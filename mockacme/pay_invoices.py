@@ -212,13 +212,18 @@ class PayInvoices:
                            % self.company["id"])
         new, duplicates = [], []
         for message in json.loads(raw or b"[]") if status == 200 else []:
+            # What this message brought when it was read before, if it was. An
+            # invoice that is in it twice is a copy too, the first time.
+            before = {key for key, record in self.ledger.items()
+                      if message["id"] in record.get("read_from", ())}
             for invoice in read_invoices(message["payload"]):
                 key = "%s/%s" % (invoice.supplier, invoice.number)
                 if key in self.ledger:
-                    seen = self.ledger[key].setdefault("read_from", [])
-                    if message["id"] not in seen:
-                        seen.append(message["id"])
+                    if key not in before:
                         duplicates.append(key)
+                        seen = self.ledger[key].setdefault("read_from", [])
+                        if message["id"] not in seen:
+                            seen.append(message["id"])
                     continue
                 self.ledger[key] = {"invoice": asdict(invoice), "status": "open",
                                     "problem": "", "msg_id": "", "settles_on": "",

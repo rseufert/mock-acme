@@ -394,6 +394,22 @@ class PayingSupplierInvoices(unittest.TestCase):
         self.assertEqual(self.statuses()[key], ("paid", ""))
         self.assertEqual(before - self.balance(), 106800)
 
+    def test_an_invoice_twice_in_one_message_is_reported_once(self):
+        self.invoiced("PO-7021")
+        status, raw = call(EDI, "GET", "/_mock/mailbox?partner=ACME&kind=invoice&leave")
+        [message] = json.loads(raw)
+        # The same UNH..UNT a second time in the same interchange.
+        payload = message["payload"]
+        one = payload[payload.index("UNH"):payload.index("UNZ")]
+        message["payload"] = payload.replace(one, one + one)
+        self.run_.ledger = {}
+        with unittest.mock.patch.object(pay_invoices, "call", return_value=(
+                status, json.dumps([message]).encode())):
+            collected = self.run_.collect()
+            [key] = collected["new"]
+            self.assertEqual(collected["duplicates"], [key])
+            self.assertEqual(self.run_.collect(), {"new": [], "duplicates": []})
+
     def test_invoices_a_run_collected_and_did_not_save_are_collected_again(self):
         self.supplier_behaves("duplicate-invoice")
         first = self.invoiced("PO-7020")
