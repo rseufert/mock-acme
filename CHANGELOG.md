@@ -8,7 +8,24 @@ says so where it does.
 
 ## [Unreleased]
 
-Nothing yet.
+**`invoice_check` needs mock-sap 0.23.0 or later**, and so do
+`procure_to_pay` and `e_invoice`, which post through it. An older one answers
+status `51` to the invoices they now send, and posts nothing.
+
+### Changed
+
+- **The `INVOIC` that `invoice_check` sends has its total, tax, date and line
+  amounts in the codes SAP documents** (mock-sap#210). The total is in
+  `E1EDS01` `011`, the tax in `E1EDK04` `MWSBT`, the date in `E1EDK03` `012`,
+  and each line's amount in `E1EDP26` `003`. It used to send the total in `010`, the net in `011`, the tax in `205`
+  and the date in `026`, which mock-sap read up to 0.22.0 and SAP does not.
+  The amounts posted, owed and paid are the same.
+- **An invoice's net days go to SAP as days** (mock-sap#215), in `E1EDK18`
+  `003`, and not as a key in `ZTERM`. An invoice on 14 days, or any number
+  other than 0, 30, 45 and 60, had no key and was posted as due at once; now it
+  is due when it says. The posted invoice has `NetPaymentDays` and a blank
+  `PaymentTerms`. `TERMS_BY_NET_DAYS` is gone.
+- The test extra requires `mock-sap>=0.23.0`, from 0.22.0.
 
 ## [0.7.0] - 2026-10-29
 

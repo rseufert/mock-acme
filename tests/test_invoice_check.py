@@ -145,8 +145,8 @@ class SupplierInvoices(unittest.TestCase):
         """A payable's lines carry the amounts, not just its total.
 
         A total that is right over lines worth nothing is still wrong: matching
-        in SAP happens per item, against the purchase order line. NETWR and
-        VGBEL/VGPOS on each E1EDP01 are what put them there.
+        in SAP happens per item, against the purchase order line. E1EDP26/003
+        and E1EDP02/001 in each E1EDP01 are what put them there.
         """
         po = self.order()
 
@@ -169,7 +169,7 @@ class SupplierInvoices(unittest.TestCase):
         What this cannot show is that the baseline is the *invoice's* date
         rather than the posting date: mock-edi bills on the current date, so the
         two are the same here and an assertion would prove nothing. The date is
-        read from BIG01 and sent as E1EDK03/026 - see invoic_idoc - and a test
+        read from BIG01 and sent as E1EDK03/012 - see invoic_idoc - and a test
         that could tell them apart needs a supplier that backdates.
         """
         po = self.order()
@@ -182,7 +182,8 @@ class SupplierInvoices(unittest.TestCase):
         baseline = sap_date(invoice["DueCalculationBaseDate"])
         self.assertEqual(sap_date(item["NetDueDate"]),
                          baseline + datetime.timedelta(days=30))
-        self.assertEqual(invoice["PaymentTerms"], "NT30")
+        self.assertEqual(invoice["NetPaymentDays"], 30)
+        self.assertEqual(invoice["PaymentTerms"], "", "days were sent, and no key")
 
     def test_short_shipment_billed_as_shipped_is_posted(self):
         # Checking the invoice against the PO quantity would block this one.
@@ -447,6 +448,27 @@ class ASupplierThatChargesTax(unittest.TestCase):
                                   ("S", "0000400000", Decimal("1250.00"))])
 
 
+class TheTermsAnInvoiceGives(unittest.TestCase):
+    """The net days as SAP reads them, with no mock involved (mock-sap#215)."""
+
+    def idoc(self, net_days):
+        invoice = read_810(ReadingTaxFromAnInvoice.INVOICE % "")
+        return invoic_idoc(dict(invoice, net_days=net_days), ReadingTaxFromAnInvoice.PO)
+
+    def test_the_days_go_as_the_supplier_sent_them(self):
+        """14 has no key in a short table, and went as payable at once."""
+        for days in (0, 14, 30):
+            idoc = self.idoc(days)
+            self.assertIn("<E1EDK18><QUALF>003</QUALF><TAGE>%d</TAGE></E1EDK18>" % days, idoc)
+            self.assertNotIn("ZTERM", idoc)
+
+    def test_an_invoice_that_gives_no_days_sends_no_terms(self):
+        self.assertNotIn("E1EDK18", self.idoc(None))
+
+    def test_a_due_date_before_the_invoice_is_due_at_once(self):
+        self.assertIn("<TAGE>0</TAGE>", self.idoc(-5))
+
+
 class ReadingTaxFromAnInvoice(unittest.TestCase):
     """The 810 reader and the match on their own, with no mock involved."""
 
@@ -465,8 +487,9 @@ class ReadingTaxFromAnInvoice(unittest.TestCase):
         invoice = read_810(self.INVOICE.replace("135313", "125000") % "")
         self.assertEqual(invoice["tax"], Decimal("0.00"))
         self.assertEqual(self.check(invoice), [])
-        self.assertNotIn("<SUMID>205</SUMID>", invoic_idoc(invoice, self.PO))
-        self.assertNotIn("<SUMID>011</SUMID>", invoic_idoc(invoice, self.PO))
+        idoc = invoic_idoc(invoice, self.PO)
+        self.assertNotIn("E1EDK04", idoc)
+        self.assertIn("<SUMID>011</SUMID><SUMME>1250</SUMME>", idoc)
 
     def test_the_tax_is_added_in_before_the_total_is_compared(self):
         invoice = read_810(self.INVOICE % "TXI*ST*103.13~")
@@ -489,10 +512,20 @@ class ReadingTaxFromAnInvoice(unittest.TestCase):
         self.assertEqual(self.check(invoice), [
             "lines add up to 1250.00, invoice total is 1353.13"])
 
-    def test_sap_is_told_the_net_the_tax_and_the_gross_apart(self):
+    def test_sap_is_told_the_total_the_tax_and_the_lines_by_its_own_codes(self):
+        """The codes on SAP's page for inbound invoices, and none of the ones
+        mock-sap read in their place up to 0.22.0 (mock-sap#210)."""
         idoc = invoic_idoc(read_810(self.INVOICE % "TXI*ST*103.13~"), self.PO)
-        for sumid, amount in (("010", "1353.13"), ("011", "1250.00"), ("205", "103.13")):
-            self.assertIn("<SUMID>%s</SUMID><SUMME>%s</SUMME>" % (sumid, amount), idoc)
+        for said in ("<E1EDS01><SUMID>011</SUMID><SUMME>1353.13</SUMME></E1EDS01>",
+                     "<E1EDK04><MWSBT>103.13</MWSBT></E1EDK04>",
+                     "<E1EDK03><IDDAT>012</IDDAT><DATUM>20261005</DATUM></E1EDK03>",
+                     "<E1EDP02><QUALF>001</QUALF><BELNR>4500000001</BELNR>"
+                     "<ZEILE>00010</ZEILE></E1EDP02>",
+                     "<E1EDP26><QUALF>003</QUALF><BETRG>1250.00</BETRG></E1EDP26>"):
+            self.assertIn(said, idoc)
+        for old in ("<SUMID>010</SUMID>", "<SUMID>205</SUMID>", "<IDDAT>026</IDDAT>",
+                    "NETWR", "VGBEL"):
+            self.assertNotIn(old, idoc)
 
 
 
@@ -620,8 +653,8 @@ class GoodsReceipts(unittest.TestCase):
                    "lines": {"00010": (Decimal("1"), Decimal("12.50"))},
                    "total": Decimal("12.50"), "shipment": "SHP-1"}
         po = {"Supplier": "1000012"}
-        self.assertIn("<E1EDP02><QUALF>016</QUALF><BELNR>SHP-1</BELNR></E1EDP02></E1EDP01>",
-                      invoic_idoc(invoice, po))
+        self.assertIn("<E1EDP02><QUALF>016</QUALF><BELNR>SHP-1</BELNR></E1EDP02>"
+                      "<E1EDP26>", invoic_idoc(invoice, po))
         self.assertNotIn("<QUALF>016</QUALF>", invoic_idoc(dict(invoice, shipment=""), po))
 
     def test_a_notice_read_again_is_not_received_again(self):

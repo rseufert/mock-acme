@@ -42,6 +42,11 @@ python3 -m pip install mock-acme
 That installs the package and nothing else. The mocks it talks to are separate:
 `pip install mock-sap mock-edi mock-bank mock-einvoice`.
 
+`invoice_check` needs **mock-sap 0.23.0 or later**, and so do `procure_to_pay`
+and `e_invoice`, which post through it. The totals, tax, date, terms and line
+amounts of an invoice go in the codes SAP documents, and an older mock-sap read
+others: it answers status `51` and posts nothing.
+
 `payment_run` needs **mock-sap 0.19.0 or later**. It writes which payment run
 has an invoice on the invoice itself, which an older mock-sap refuses, so
 nothing is paid. And against an older one, a customer's payment that quotes
@@ -103,7 +108,9 @@ mock-bank's own reader. The samples and their licence are in
 PAYMENT_RUN_FORMAT=nacha python3 -m unittest -v tests.test_payment_run
 ```
 
-The released mocks are what a pull request is tested against. A second
+The released mocks are what a pull request is tested against, on Linux and
+Windows. The tests run on macOS every night, in
+[`macos.yml`](.github/workflows/macos.yml), and by hand before a release. A third
 workflow, [`mocks-main.yml`](.github/workflows/mocks-main.yml), runs the same
 tests every night against each mock's `main`, so that a change merged there
 which breaks this code is seen before it is released. It is not a required

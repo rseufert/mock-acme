@@ -101,13 +101,6 @@ GOODS_RECEIPT = "101"       # the movement type of a receipt against an order
 # SAP material -> the supplier's part number (the purchasing info record)
 SUPPLIER_PART = {"TG11": "WIDGET-001", "TG12": "BRKT-050", "TG14": "GEAR-100"}
 
-# The supplier's net payment days -> SAP's terms key. Every EDI integration
-# configures a table like this, because the partner sends terms as numbers in an
-# ITD segment and SAP wants the key that names them. Nothing is guessed: a net
-# figure with no key is sent with no terms, which SAP reads as payable at once,
-# rather than being rounded to whichever key is closest.
-TERMS_BY_NET_DAYS = {0: "0001", 30: "NT30", 45: "NT45", 60: "NT60"}
-
 
 class Sap:
     """Just enough of an OData/IDoc client: a session and a CSRF token."""
@@ -278,18 +271,32 @@ def invoic_idoc(invoice, po):
         and this sends both, so removing ``009`` changes nothing here - but the
         fallback is this mock's kindness, not something to rely on against a
         real system, where ``009`` is where an invoicing party's reference goes.
-      - ``E1EDK03`` with ``IDDAT`` ``026``, the invoice date, which becomes the
+      - ``E1EDK03`` with ``IDDAT`` ``012``, the document date, which becomes the
         payable's baseline date and so decides when it falls due.
-      - ``NETWR`` and ``VGBEL``/``VGPOS`` per item, or the payable's lines carry
-        no value and name no purchase order.
+      - ``E1EDK18`` with ``QUALF`` ``003``, the net payment days, when the
+        invoice gives any. They go as the number the supplier sent: SAP reads
+        days here and no terms key, so 14 days need no key that means 14.
+      - ``E1EDP26`` with ``QUALF`` ``003`` per item, the line's amount, and
+        ``E1EDP02`` with ``QUALF`` ``001``, its purchase order and item. Without
+        them the payable's lines carry no value and name no purchase order.
       - ``E1EDP02`` with ``QUALF`` **016** per item, where the invoice names its
         shipment: the supplier's delivery note, by which SAP finds the goods
         receipt the item bills and keeps it on the item (mock-sap#193).
-      - ``E1EDS01`` sums. ``010`` is what is owed, tax included. When the
-        invoice carries tax, ``011`` is the net and ``205`` the tax, so that SAP
-        books the expense and the input tax apart instead of expensing the tax.
-        Those three qualifiers are the ones mock-sap reads; they were not
-        checked against a real system's partner profile.
+      - ``E1EDS01`` with ``SUMID`` ``011``, what is owed, tax included.
+      - ``E1EDK04`` with ``MWSBT``, the tax, when the invoice carries any, so
+        that SAP books the expense and the input tax apart instead of expensing
+        the tax. All the invoice's taxes go as one amount. SAP also reads the
+        sender's tax key and rate there (``MWSKZ``, ``MSATZ``), and converts them
+        to its own tax code by its table T076M. Neither is sent, because mock-sap
+        does not read them. A real system would need them.
+
+    Those codes are the ones SAP documents in "Inbound Processing of IDocs
+    Received", for invoice verification. One thing here falls short of that
+    page: it lists the company code (``E1EDKA1`` with ``PARVW`` ``RE``) and the
+    tax code as mandatory, and neither is sent. This used to send the total in
+    ``010``, the net in ``011``, the tax in ``205``, the date in ``026`` and the
+    terms as a key in ``E1EDK01``/``ZTERM``, which is what mock-sap read up to
+    0.22.0 and not what SAP reads (mock-sap#210, mock-sap#215).
 
     The supplier number comes from the purchase order in SAP, not from the 810:
     the invoice names the supplier by their EDI id (``N1*RE*...*92*MOCKEDI``),
@@ -297,32 +304,32 @@ def invoic_idoc(invoice, po):
     """
     supplier = po["Supplier"]
     currency = invoice.get("currency") or po.get("DocumentCurrency") or "USD"
-    terms = TERMS_BY_NET_DAYS.get(invoice.get("net_days"), "")
+    # A due date before the invoice's own is due at once, not in minus days.
+    days = invoice.get("net_days")
+    terms = ("" if days is None else
+             "<E1EDK18><QUALF>003</QUALF><TAGE>%d</TAGE></E1EDK18>" % max(days, 0))
     tax = invoice.get("tax") or Decimal("0.00")
     note = ("<E1EDP02><QUALF>016</QUALF><BELNR>%s</BELNR></E1EDP02>" % invoice["shipment"]
             if invoice.get("shipment") else "")
-    sums = "<E1EDS01><SUMID>010</SUMID><SUMME>%s</SUMME></E1EDS01>" % invoice["total"]
-    if tax:
-        sums += ("<E1EDS01><SUMID>011</SUMID><SUMME>%s</SUMME></E1EDS01>"
-                 "<E1EDS01><SUMID>205</SUMID><SUMME>%s</SUMME></E1EDS01>"
-                 % (invoice["total"] - tax, tax))
+    taxed = "<E1EDK04><MWSBT>%s</MWSBT></E1EDK04>" % tax if tax else ""
     items = "".join(
         "<E1EDP01><POSEX>%s</POSEX><MENGE>%s</MENGE><VPREI>%s</VPREI>"
-        "<NETWR>%s</NETWR><VGBEL>%s</VGBEL><VGPOS>%s</VGPOS>"
-        "<E1EDP02><QUALF>001</QUALF><BELNR>%s</BELNR><ZEILE>%s</ZEILE></E1EDP02>%s</E1EDP01>"
-        % (item, qty, price, qty * price, invoice["po"], item, invoice["po"], item, note)
+        "<E1EDP02><QUALF>001</QUALF><BELNR>%s</BELNR><ZEILE>%s</ZEILE></E1EDP02>%s"
+        "<E1EDP26><QUALF>003</QUALF><BETRG>%s</BETRG></E1EDP26></E1EDP01>"
+        % (item, qty, price, invoice["po"], item, note, qty * price)
         for item, (qty, price) in sorted(invoice["lines"].items()))
     return ("<INVOIC02><IDOC BEGIN=\"1\"><EDI_DC40 SEGMENT=\"1\">"
             "<IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP><DIRECT>2</DIRECT>"
             "</EDI_DC40><E1EDK01 SEGMENT=\"1\"><BELNR>%s</BELNR>"
-            "<CURCY>%s</CURCY><ZTERM>%s</ZTERM><BSART>INVO</BSART></E1EDK01>"
+            "<CURCY>%s</CURCY><BSART>INVO</BSART></E1EDK01>"
             "<E1EDK02><QUALF>001</QUALF><BELNR>%s</BELNR></E1EDK02>"
             "<E1EDK02><QUALF>009</QUALF><BELNR>%s</BELNR></E1EDK02>"
-            "<E1EDK03><IDDAT>026</IDDAT><DATUM>%s</DATUM></E1EDK03>"
-            "<E1EDKA1><PARVW>LF</PARVW><PARTN>%s</PARTN><LIFNR>%s</LIFNR></E1EDKA1>%s"
-            "%s</IDOC></INVOIC02>"
-            % (invoice["number"], currency, terms, invoice["po"], invoice["number"],
-               invoice["date"], supplier, supplier, items, sums))
+            "<E1EDK03><IDDAT>012</IDDAT><DATUM>%s</DATUM></E1EDK03>"
+            "<E1EDKA1><PARVW>LF</PARVW><PARTN>%s</PARTN><LIFNR>%s</LIFNR></E1EDKA1>%s%s%s"
+            "<E1EDS01><SUMID>011</SUMID><SUMME>%s</SUMME></E1EDS01></IDOC></INVOIC02>"
+            % (invoice["number"], currency, invoice["po"], invoice["number"],
+               invoice["date"], supplier, supplier, taxed, terms, items,
+               invoice["total"]))
 
 
 class InvoiceCheck:
