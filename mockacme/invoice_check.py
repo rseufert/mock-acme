@@ -144,15 +144,16 @@ def edi(base, method, path, body=None):
         return json.loads(response.read())
 
 
-def send_order(sap, edi_base, po_number, sender, receiver="MOCKEDI", control=1):
+def send_order(sap, edi_base, po_number, sender, receiver="MOCKEDI", control=1, now=None):
     """Send an SAP purchase order to the supplier as an 850.
 
     The minimum needed to set up an invoice; po_bridge.py does this
-    properly and brings the 855 back.
+    properly and brings the 855 back. `now` is the date and time on the 850,
+    and the present, in UTC, without it.
     """
     po = sap.purchase_order(po_number)
     items = po["to_PurchaseOrderItem"]["results"]
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
     body = ["ST*850*0001", "BEG*00*SA*%s**%s" % (po_number, now.strftime("%Y%m%d"))]
     # CUR, or the supplier bills in whatever its own default is - USD, for
     # mock-edi - and an order placed in EUR comes back invoiced in dollars. The

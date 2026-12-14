@@ -125,7 +125,11 @@ def ordrsp_idoc(po_number, lines):
 
 
 class Bridge:
-    def __init__(self, sap, edi_base, our_id, supplier_id):
+    """`now` is the clock the 850s are dated by: called for each one, and the
+    computer's own, in UTC, unless one is given."""
+
+    def __init__(self, sap, edi_base, our_id, supplier_id, now=None):
+        self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         self.sap, self.edi_base = sap, edi_base
         self.our_id, self.supplier_id = our_id, supplier_id
         self.control = 0
@@ -143,7 +147,7 @@ class Bridge:
         po = self.sap.purchase_order(po_number)
         self.control += 1
         return self._edi("POST", "/edi",
-                         build_850(po, self.our_id, self.supplier_id, self.control))
+                         build_850(po, self.our_id, self.supplier_id, self.control, self.now()))
 
     def receive(self):
         """Pick up the supplier's 855s and post each one into SAP.

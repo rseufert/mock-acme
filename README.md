@@ -52,6 +52,23 @@ has an invoice on the invoice itself, which an older mock-sap refuses, so
 nothing is paid. And against an older one, a customer's payment that quotes
 the number of an invoice already paid reopens that invoice.
 
+### Against mocks on a pinned clock
+
+What mock-acme sends is dated by the computer's clock, in UTC. Against mocks
+that were started at a fixed time, give it a clock of your own, so that the same
+run writes the same dates on any day:
+
+```python
+p2p = ProcureToPay(sap, edi, bank, our_id="ACME", company=company,
+                   now=lambda: datetime.datetime(2026, 10, 1, 9, 0, tzinfo=datetime.timezone.utc))
+```
+
+`now` is called for each document, so it can follow mocks that are moved on in
+between. `ProcureToPay`, `PaymentRun`, `PayInvoices`, `Bridge` and `EInvoices` each
+take one. It dates documents and does not choose when to pay: a payment run is
+given its date, and only `PayInvoices.pay` goes by the clock when it is given
+none.
+
 ## Tested against
 
 What each release was tested against: the mocks CI installed for the run on

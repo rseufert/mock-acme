@@ -59,7 +59,7 @@ from __future__ import annotations
 import datetime
 import urllib.parse
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from . import invoice_check
 from . import payment_run
@@ -173,16 +173,24 @@ class ProcureToPay:
     pay what the run before it sent, with nothing kept here. A
     `payment_run.Register` is the caller's own second record of that; see it
     for what it adds and what it costs.
+
+    `now` is the clock everything written here is dated by: the 850, the
+    payment file and the 820. It is called each time, so it can follow mocks
+    that are moved on in between, and it is the computer's own, in UTC, unless
+    one is given. It does not choose when to pay: `pay` is told that.
     """
 
     def __init__(self, sap: str, edi: str, bank: str, our_id: str,
                  company: Dict[str, str], durable: bool = True,
-                 register: Optional[payment_run.Register] = None):
+                 register: Optional[payment_run.Register] = None,
+                 now: Optional[Callable[[], datetime.datetime]] = None):
+        self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         self.sap_url, self.edi, self.bank = sap, edi, bank
         self.sap = invoice_check.Sap(sap)
         check = DurableInvoiceCheck if durable else invoice_check.InvoiceCheck
         self.check = check(self.sap, edi, our_id)
-        self.payments = payment_run.PaymentRun(sap, bank, company, register=register)
+        self.payments = payment_run.PaymentRun(sap, bank, company, register=register,
+                                               now=self.now)
 
     # -- 1. order --------------------------------------------------------------
 
@@ -194,7 +202,7 @@ class ProcureToPay:
         fulfilling it twice, which is correct of it and easy to trip over.
         """
         return invoice_check.send_order(self.sap, self.edi, po_number,
-                                        sender=sender, control=control)
+                                        sender=sender, control=control, now=self.now())
 
     # -- 2. match and post ----------------------------------------------------
 
@@ -259,5 +267,5 @@ class ProcureToPay:
             if item.status == "cleared" and item.reason not in documents:
                 documents.append(item.reason)
         return [remittance.tell_the_supplier(self.sap, self.edi, document, sender,
-                                             control=control + offset)
+                                             control=control + offset, now=self.now())
                 for offset, document in enumerate(documents)]

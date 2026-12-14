@@ -98,14 +98,15 @@ def read_pexr2002(xml):
     }
 
 
-def advice_820(advice, sender, receiver="MOCKEDI", control=1, total=None):
+def advice_820(advice, sender, receiver="MOCKEDI", control=1, total=None, now=None):
     """The advice as an X12 820 interchange.
 
     `total` overrides what goes in BPR02, which is only useful to a test that
     wants to see the supplier refuse a total disagreeing with its rows. The
-    default is the figure the IDoc carried.
+    default is the figure the IDoc carried. `now` is the date and time on the
+    interchange, and the present, in UTC, without it.
     """
-    now = datetime.datetime.now(datetime.timezone.utc)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
     amount = advice["total"] if total is None else Decimal(total)
     body = [
         "ST*820*0001",
@@ -158,15 +159,15 @@ def send(edi_base, interchange):
 
 
 def tell_the_supplier(sap, edi_base, clearing_document, sender,
-                      control=1, total=None):
+                      control=1, total=None, now=None):
     """Generate the advice for a payment and send it on as an 820.
 
     Returns what SAP generated and what the supplier made of it, so a caller
-    can see both halves rather than only the end.
+    can see both halves rather than only the end. `now` dates the 820.
     """
     generated = generate_advice(sap, clearing_document)
     advice = read_pexr2002(generated["xml"])
-    interchange = advice_820(advice, sender, control=control, total=total)
+    interchange = advice_820(advice, sender, control=control, total=total, now=now)
     return {"generated": generated, "advice": advice,
             "interchange": interchange,
             "receipt": send(edi_base, interchange)}

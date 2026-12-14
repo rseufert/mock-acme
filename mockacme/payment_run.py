@@ -77,7 +77,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
@@ -368,10 +368,16 @@ class PaymentRun:
 
     `register` is optional: the run's own copy of the same fact, from before
     SAP could hold it. See `Register` for what it adds and what it costs.
+
+    `now` is the clock a `pain.001` says it was created by: the computer's own,
+    in UTC, unless one is given. It does not choose the run date, which `run` is
+    given, and a NACHA file has no other: it is dated by the run.
     """
 
     def __init__(self, sap: str, bank: str, company: Dict[str, str],
-                 file_format: str = "iso20022", register: Optional[Register] = None):
+                 file_format: str = "iso20022", register: Optional[Register] = None,
+                 now: Optional[Callable[[], datetime.datetime]] = None):
+        self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         # None unless given one: SAP's open item is where "in payment" lives.
         self.register = register
         self.sap = sap
@@ -700,8 +706,7 @@ class PaymentRun:
         initiation = add(document, "CstmrCdtTrfInitn")
         header = add(initiation, "GrpHdr")
         add(header, "MsgId", run.msg_id)
-        add(header, "CreDtTm", datetime.datetime.now(datetime.timezone.utc)
-            .replace(microsecond=0).isoformat())
+        add(header, "CreDtTm", self.now().replace(microsecond=0).isoformat())
         add(header, "NbOfTxs", str(len(items)))
         add(header, "CtrlSum", total)
         add(add(header, "InitgPty"), "Nm", self.company["name"])
