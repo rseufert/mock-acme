@@ -65,13 +65,22 @@ jobs:
         if: matrix.python != '3.8'
         run: python -m pip install -e ".[test]"
       # Building the package takes setuptools 77, and that needs Python 3.9. So
-      # for 3.8 the system's Python builds the wheel and 3.8 installs it, which
-      # is what somebody on 3.8 gets from PyPI.
-      - name: Install the mocks, and this package as a wheel another Python built
+      # for 3.8 a later Python builds the wheel and 3.8 installs it, which is
+      # what somebody on 3.8 gets from PyPI. Not the system's Python: on Ubuntu
+      # 22.04 it builds with its own old setuptools, whatever is asked for, and
+      # makes an empty package named UNKNOWN. Hence the wheel by its name too.
+      - name: A later Python to build the package for 3.8
+        if: matrix.python == '3.8'
+        id: builder
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          update-environment: false
+      - name: Install the mocks, and this package as a wheel the later Python built
         if: matrix.python == '3.8'
         run: |
-          /usr/bin/python3 -m pip wheel --no-deps -w /tmp/built .
-          python -m pip install "$(ls /tmp/built/*.whl)[test]"
+          "${{ steps.builder.outputs.python-path }}" -m pip wheel --no-deps -w /tmp/built .
+          python -m pip install "$(ls /tmp/built/mock_acme-*.whl)[test]"
       - name: Say which mocks these are
         run: python -m pip list
       - name: Run the tests against the released mocks
