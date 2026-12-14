@@ -300,4 +300,5 @@ The originals were removed from those repositories on 2026-10-05, and each
 left an `examples/README.md` saying which file became which. This is the only
 copy.
 
-The repository's settings are described in [docs/GITHUB.md](docs/GITHUB.md).
+The repository's settings are described in [docs/GITHUB.md](docs/GITHUB.md), and
+how to contribute in [CONTRIBUTING.md](CONTRIBUTING.md).
