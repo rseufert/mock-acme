@@ -8,7 +8,18 @@ says so where it does.
 
 ## [Unreleased]
 
-Nothing yet.
+**`invoice_check` needs mock-sap 0.23.0 or later.** An older one answers
+status `51` to the invoices it now sends, and posts nothing.
+
+### Changed
+
+- **The `INVOIC` that `invoice_check` sends uses the codes SAP documents**
+  (mock-sap#210). The total is in `E1EDS01` `011`, the tax in `E1EDK04`
+  `MWSBT`, the date in `E1EDK03` `012`, and each line's amount in `E1EDP26`
+  `003`. It used to send the total in `010`, the net in `011`, the tax in `205`
+  and the date in `026`, which mock-sap read up to 0.22.0 and SAP does not.
+  What is posted, owed and paid is the same.
+- The test extra requires `mock-sap>=0.23.0`, from 0.22.0.
 
 ## [0.7.0] - 2026-10-29
 

@@ -137,7 +137,7 @@ class PurchaseCase(unittest.TestCase):
 <E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><ZTERM>NT30</ZTERM></E1EDK01>
 <E1EDKA1 SEGMENT="1"><PARVW>LF</PARVW><PARTN>%s</PARTN></E1EDKA1>
 <E1EDK02 SEGMENT="1"><QUALF>009</QUALF><BELNR>%s</BELNR></E1EDK02>
-<E1EDS01 SEGMENT="1"><SUMID>010</SUMID><SUMME>%s</SUMME></E1EDS01>
+<E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>%s</SUMME></E1EDS01>
 </IDOC></INVOIC02>""" % (supplier, reference, gross))
         receipt = self.sap.request("POST", "/sap/bc/idoc", idoc, "application/xml")
         self.assertEqual(receipt["STATUS"], "53", receipt)
