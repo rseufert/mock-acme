@@ -18,6 +18,30 @@ says so where it does.
   against mocks on a pinned clock wrote other dates on another day. With no
   `now` given, nothing changes.
 
+### Changed
+
+- **`PayInvoices.pay` sends one `pain.001` for each invoice** ([#76]), where it
+  sent one for all of them, and its answer says what became of each: `files`
+  has the invoice, the `msg_id` and the `http_status` of every file. The
+  `msg_id` and `http_status` beside `payments` are gone, and `payments` is now
+  only the invoices whose file the bank has read. **A run left unfinished by
+  0.8.0 is not recognised:** finish and save it before upgrading, because its
+  payments are sent under other message ids here.
+
+### Fixed
+
+- **`pay_invoices` started again after a crash cannot pay twice** ([#76]). The
+  `MsgId` was made from the date and from everything else being paid, so a run
+  started again the next day, or after one more invoice had arrived, sent a file
+  the bank had not seen. It is now made from the invoice alone.
+- **An invoice sent to a bank that did not answer is sent again** ([#76]). It
+  was `submitted` with nothing to say so, and never sent. It is now
+  `unanswered`, the report says why, and the next run sends it under the same
+  `MsgId`, so a bank that did have it refuses the copy.
+- **An invoice the bank refused can be paid the same day it is put right**
+  ([#76]). The new payment had the refused one's `MsgId`, so the bank took it
+  for a copy and it stayed `submitted`.
+
 ## [0.8.0] - 2026-12-14
 
 Invoices go to SAP in the codes SAP documents.
@@ -560,3 +584,4 @@ These differ from the last copies the mocks carried.
 [#56]: https://github.com/rseufert/mock-acme/issues/56
 [#63]: https://github.com/rseufert/mock-acme/issues/63
 [#72]: https://github.com/rseufert/mock-acme/issues/72
+[#76]: https://github.com/rseufert/mock-acme/issues/76

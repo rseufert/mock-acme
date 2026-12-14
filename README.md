@@ -20,7 +20,7 @@ describes each one, and the mocks' own pages are linked from it.
 | --- | --- | --- |
 | `mockacme.po_bridge` | a purchase order out as an 850, the 855 back as an ORDRSP IDoc | SAP, supplier |
 | `mockacme.invoice_check` | the supplier's 856 received in SAP as a goods receipt, and its 810 matched to the order and the receipt, posted as an INVOIC IDoc or blocked, or held while the invoice's own shipment has not been received | SAP, supplier |
-| `mockacme.pay_invoices` | a supplier's 810s, paid as a pain.001 and followed to the statement | supplier, bank |
+| `mockacme.pay_invoices` | a supplier's 810s, each paid in a pain.001 and followed to the statement | supplier, bank |
 | `mockacme.payment_run` | SAP's open items, paid as a pain.001 or a NACHA file, cleared by posting the statement as a FINSTA01 | SAP, bank |
 | `mockacme.remittance` | SAP's payment advice (a PEXR2002 it generates) out as an 820, and what the supplier made of it | SAP, supplier |
 | `mockacme.procure_to_pay` | one purchase from the order to the cleared payment, and the supplier told what it was for; a backorder as a second payable on the same order; an invoice ahead of its ship notice, not paid until the notice comes | all three |

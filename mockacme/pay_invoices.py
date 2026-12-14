@@ -10,15 +10,20 @@ the bank sends back, which invoices are actually paid.
                                          ◀──camt.054──  debited on the settlement date
                                          ◀──camt.053──  the statement: this is "paid"
 
-Four things it gets right that are easy to get wrong:
+Things it gets right that are easy to get wrong:
 
 - **Accepted is not paid.** A `pain.002` that accepts a payment says the bank
   will try. The invoice is *scheduled* until a `camt.053` shows the debit, and
   a `camt.054` saying the money left is still not the statement.
-- **A retried run sends the same file.** The `MsgId` is derived from the
-  payments in it, so a run that crashed after sending and is run again sends a
-  file the bank has already seen. The bank refuses it with `DUPL`, and the
-  refusal must not undo the original's acceptance.
+- **A retried run cannot pay twice.** Each invoice goes in a file of its own,
+  and the `MsgId` is derived from the invoice and nothing else: not the day,
+  and not what else is being paid. So a run that crashed after sending and is
+  run again, tomorrow or with more to pay, sends a `MsgId` the bank has
+  already seen. The bank refuses it with `DUPL`, and the refusal must not undo
+  the original's acceptance.
+- **Sent is not received.** A bank that does not answer may or may not have
+  the file. The invoice is *unanswered*, and the next run sends it again,
+  which is safe for the same reason.
 - **A return reopens what the statement paid.** A payment the supplier's bank
   sends back shows up days later as a credit on the statement, under the same
   `EndToEndId`. The invoice is owed again, and nothing else will say so.
@@ -46,7 +51,7 @@ from typing import Callable, Dict, List, Optional
 from xml.etree import ElementTree as ET
 
 from .bank_messages import (  # noqa: F401 - call is used by the tests
-    ACCEPTED, PAIN001, bank_documents, call, child_text, entries, tag)
+    ACCEPTED, NO_ANSWER, PAIN001, bank_documents, call, child_text, entries, tag)
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +165,14 @@ def read_invoices(payload: str) -> List[Invoice]:
 # The run
 # ---------------------------------------------------------------------------
 
+# What the bank answers about a file it has read: taken, or refused. Either
+# way its `pain.002` says which payments it took. Anything else, or nothing,
+# leaves open whether the bank has the file at all.
+READ_BY_THE_BANK = (202, 422)
+
+# Sent, and the bank's `pain.002` not read yet.
+AWAITING_STATUS = ("submitted", "unanswered")
+
 class PayInvoices:
     """Collect invoices, pay them, and reconcile what the bank says.
 
@@ -201,51 +214,73 @@ class PayInvoices:
                     continue
                 self.ledger[key] = {"invoice": asdict(invoice), "status": "open",
                                     "problem": "", "msg_id": "", "settles_on": "",
-                                    "booked_on": ""}
+                                    "booked_on": "", "refusals": 0}
                 new.append(key)
         return {"new": new, "duplicates": duplicates}
 
     # -- 2. pay --------------------------------------------------------------
 
     def payable(self) -> List[str]:
-        """Open invoices with nothing wrong with them, in a stable order."""
+        """Open invoices with nothing wrong with them, and those sent to a bank
+        that did not answer, in a stable order."""
         return sorted(key for key, record in self.ledger.items()
-                      if record["status"] == "open" and not record["problem"])
+                      if record["status"] == "unanswered"
+                      or (record["status"] == "open" and not record["problem"]))
 
     def pay(self, today: Optional[datetime.date] = None) -> Dict:
-        """Send one pain.001 for every payable invoice, each on its due date."""
+        """Send every payable invoice in a pain.001 of its own, on its due date.
+
+        `files` is what was sent: the invoice, the `MsgId` and the bank's HTTP
+        status. `payments` is the invoices whose file the bank has read; one
+        that is in `files` and not there is sent again by the next run.
+        """
         today = today or self.now().date()
-        payments = []
+        files = []
         for key in self.payable():
             record = self.ledger[key]
             invoice = Invoice(**record["invoice"])
             vendor = self.vendors.get(invoice.supplier)
             if vendor is None:
-                record["problem"] = "no bank details on file for %s" % invoice.supplier
+                if record["status"] == "open":
+                    record["problem"] = "no bank details on file for %s" % invoice.supplier
                 continue
-            payments.append((key, invoice, vendor, max(invoice.due_on, today)))
-        if not payments:
-            return {"msg_id": "", "payments": [], "http_status": None}
+            when = max(invoice.due_on, today)
+            msg_id = self.message_id(key, record)
+            # Written down before it is sent: whatever comes of the request,
+            # the bank's messages about this file can be matched to it.
+            record.update(status="unanswered", msg_id=msg_id, settles_on=when.isoformat(),
+                          problem="sent, and the bank has not answered")
+            status, body = call(self.bank, "POST", "/payments", self.payment_file(
+                msg_id, [(key, invoice, vendor, when)]), "application/xml")
+            if status in READ_BY_THE_BANK:
+                record.update(status="submitted", problem="")
+            else:
+                said = ("HTTP %d" % status if status != NO_ANSWER
+                        else body.decode("utf-8", "replace"))
+                record["problem"] = ("the bank did not take the file (%s): the next "
+                                     "run sends it again" % said)
+            files.append({"payment": key, "msg_id": msg_id, "http_status": status})
+        return {"files": files, "payments": [f["payment"] for f in files
+                                             if f["http_status"] in READ_BY_THE_BANK]}
 
-        msg_id = self.message_id(payments)
-        status, _body = call(self.bank, "POST", "/payments",
-                             self.payment_file(msg_id, payments), "application/xml")
-        for key, _invoice, _vendor, when in payments:
-            self.ledger[key].update(status="submitted", msg_id=msg_id,
-                                    settles_on=when.isoformat())
-        return {"msg_id": msg_id, "payments": [p[0] for p in payments],
-                "http_status": status}
-
-    def message_id(self, payments) -> str:
-        """The same payments always make the same MsgId.
+    def message_id(self, key: str, record: Dict) -> str:
+        """The same payment of the same invoice always has the same MsgId.
 
         That is what makes a retry safe: a run that crashed after sending
-        sends a file the bank has already seen, and the bank refuses it.
+        sends a file the bank has already seen, and the bank refuses it. So
+        nothing goes in that a later run could see differently, such as the
+        date. An invoice the bank refused or sent back is a new payment when
+        it is paid again, so the times that happened are part of it.
         """
-        digest = hashlib.sha1("\n".join(
-            "%s|%s|%s" % (key, invoice.total, when.isoformat())
-            for key, invoice, _vendor, when in payments).encode("utf-8"))
+        digest = hashlib.sha1(("%s|%s|%d" % (
+            key, record["invoice"]["total"],
+            record.get("refusals", 0))).encode("utf-8"))
         return "%s-%s" % (self.company["id"], digest.hexdigest()[:12].upper())
+
+    def reopen(self, record: Dict, problem: str) -> None:
+        """The payment came to nothing: the invoice is owed again, and held."""
+        record.update(status="open", problem=problem,
+                      refusals=record.get("refusals", 0) + 1)
 
     def payment_file(self, msg_id: str, payments) -> str:
         ET.register_namespace("", PAIN001)
@@ -299,8 +334,8 @@ class PayInvoices:
 
     def record_for(self, msg_id: str, end_to_end_id: str) -> Optional[Dict]:
         """The ledger record a bank message is about: the invoice number, in
-        the file it was sent in. Two suppliers can use the same number; two
-        payments in one of our files cannot."""
+        the file it was sent in. Two suppliers can use the same number, and
+        their invoices go in two files."""
         for record in self.ledger.values():
             if record["msg_id"] == msg_id and record["invoice"]["number"] == end_to_end_id:
                 return record
@@ -339,9 +374,9 @@ class PayInvoices:
             # payment was rejected, each for its own reason - and is read
             # below, payment by payment.
             for record in self.ledger.values():
-                if record["msg_id"] == msg_id and record["status"] == "submitted":
-                    record.update(status="open", problem="the bank rejected the "
-                                  "whole file: %s" % (group_reason or "no reason given"))
+                if record["msg_id"] == msg_id and record["status"] in AWAITING_STATUS:
+                    self.reopen(record, "the bank rejected the whole file: %s"
+                                % (group_reason or "no reason given"))
             return
         for info in transactions:
             record = self.record_for(msg_id, child_text(info, "OrgnlEndToEndId"))
@@ -355,24 +390,24 @@ class PayInvoices:
                 # bank's second word on it. Nothing was debited and no
                 # statement will show it, so it is owed, and held as a
                 # refusal on acceptance is.
-                record.update(status="open", problem="%s: %s (refused when it was to "
-                              "settle, after the bank had accepted it)" % (reason, detail))
+                self.reopen(record, "%s: %s (refused when it was to settle, after "
+                            "the bank had accepted it)" % (reason, detail))
                 continue
-            if record["status"] != "submitted":
+            if record["status"] not in AWAITING_STATUS:
                 continue
             if tx_status in ACCEPTED:
-                record["status"] = "scheduled"
+                record.update(status="scheduled", problem="")
             elif tx_status == "RJCT":
                 # Back to open, and held: paying it again would be rejected
                 # again. Someone has to fix the vendor's bank details first.
-                record.update(status="open", problem="%s: %s" % (reason, detail))
+                self.reopen(record, "%s: %s" % (reason, detail))
 
     def read_notification(self, notification) -> None:
         """camt.054: the money left. Worth knowing; not yet reconciled."""
         for entry in entries(notification):
             record = self.record_for(entry["msg_id"], entry["end_to_end_id"])
-            if record is not None and record["status"] in ("submitted", "scheduled"):
-                record.update(status="notified", booked_on=entry["booked_on"])
+            if record is not None and record["status"] in AWAITING_STATUS + ("scheduled",):
+                record.update(status="notified", booked_on=entry["booked_on"], problem="")
 
     def read_statement(self, statement) -> None:
         """camt.053: the only thing that makes an invoice paid."""
@@ -385,8 +420,8 @@ class PayInvoices:
                 # The payment came back (a pacs.004): the invoice is owed
                 # again. Held, not re-paid, because whatever made the
                 # supplier's bank return it will make it return it again.
-                record.update(status="open", problem="returned on %s: %s"
-                              % (entry["booked_on"], entry["returned_for"]))
+                self.reopen(record, "returned on %s: %s"
+                            % (entry["booked_on"], entry["returned_for"]))
                 continue
             if record["status"] == "paid":
                 continue
