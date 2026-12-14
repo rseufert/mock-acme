@@ -175,6 +175,8 @@ class PayingSupplierInvoices(unittest.TestCase):
         first = self.run_.pay()
         self.run_.reconcile()
 
+        # Something else emptied the mailbox, too.
+        control(BANK, "GET", "/_mock/mailbox")
         self.run_.ledger = saved
         second = self.run_.pay()
         # The same payment makes the same MsgId, so the bank knows it.
@@ -323,25 +325,82 @@ class PayingSupplierInvoices(unittest.TestCase):
                           parameters={"days": 3, "reason": "AC04"})
         [key] = self.invoiced("PO-7016")["new"]
         self.run_.pay()
-        delivered = []
-
-        def keeps_everything(base, method, path, *rest):
-            status, raw = call(base, method, path, *rest)
-            if path.startswith("/_mock/mailbox"):
-                delivered.append(raw)
-                return status, b"".join(delivered)
-            return status, raw
-
-        with unittest.mock.patch.object(pay_invoices, "call", keeps_everything):
-            self.run_.reconcile()
-            self.settle()
-            control(BANK, "POST", "/_mock/advance?days=7")
-            self.run_.reconcile()
-            first = copy.deepcopy(self.run_.ledger[key])
-            self.assertTrue(first["problem"].startswith("returned on "), first)
-            self.run_.reconcile()
+        self.run_.reconcile()
+        self.settle()
+        control(BANK, "POST", "/_mock/advance?days=7")
+        self.run_.reconcile()
+        first = copy.deepcopy(self.run_.ledger[key])
+        self.assertTrue(first["problem"].startswith("returned on "), first)
+        self.run_.reconcile()
         self.assertEqual(self.run_.ledger[key], first)
         self.assertEqual(first["refusals"], 1)
+
+    def read_and_not_saved(self):
+        """Reconcile, and lose the ledger it was written in."""
+        saved = copy.deepcopy(self.run_.ledger)
+        self.run_.reconcile()
+        read, self.run_.ledger = self.run_.ledger, saved
+        self.assertNotEqual(read, saved)
+        self.run_.reconcile()
+        self.assertEqual(self.run_.ledger, read)
+
+    def test_what_a_run_read_and_did_not_save_is_read_again(self):
+        # #84: refused, accepted, paid and returned, each read by a run that
+        # then crashed. The mailbox was emptied by it, and nobody ever knew.
+        self.run_.vendors["MOCKEDI"] = dict(CLOSED)
+        [refused] = self.invoiced("PO-7017")["new"]
+        self.run_.pay()
+        self.read_and_not_saved()
+        self.assertTrue(self.statuses()[refused][1].startswith("AC04"), self.statuses())
+
+        self.run_.vendors["MOCKEDI"] = dict(SUPPLIER)
+        self.bank_behaves(behaviour="return-later",
+                          parameters={"days": 3, "reason": "AC04"})
+        [key] = self.invoiced("PO-7018")["new"]
+        self.run_.pay()
+        self.read_and_not_saved()
+        self.assertEqual(self.statuses()[key], ("scheduled", ""))
+        number = self.run_.ledger[key]["invoice"]["number"]
+        settled = datetime.date.fromisoformat(
+            control(BANK, "GET", "/_mock/payments/%s" % number)["settlement_date"])
+        control(BANK, "POST", "/_mock/advance?to=%s" % (settled + datetime.timedelta(days=1)))
+        self.read_and_not_saved()
+        self.assertEqual(self.statuses()[key], ("paid", ""))
+        control(BANK, "POST", "/_mock/advance?days=7")
+        self.read_and_not_saved()
+        self.assertTrue(self.statuses()[key][1].startswith("returned on "), self.statuses())
+
+    def test_a_payment_after_a_return_is_not_undone_by_the_old_messages(self):
+        # Everything about the first payment is read again with the second's.
+        self.bank_behaves(behaviour="return-later",
+                          parameters={"days": 3, "reason": "AC04"})
+        [key] = self.invoiced("PO-7019")["new"]
+        self.run_.pay()
+        self.settle()
+        control(BANK, "POST", "/_mock/advance?days=7")
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key][0], "open")
+
+        self.bank_behaves(behaviour="accept")
+        self.run_.ledger[key]["problem"] = ""
+        today = datetime.date.fromisoformat(
+            control(BANK, "GET", "/_mock/state")["clock"]["date"])
+        before = self.balance()
+        self.assertEqual(self.run_.pay(today)["payments"], [key])
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("scheduled", ""))
+        self.settle()
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("paid", ""))
+        self.assertEqual(before - self.balance(), 106800)
+
+    def test_invoices_a_run_collected_and_did_not_save_are_collected_again(self):
+        self.supplier_behaves("duplicate-invoice")
+        first = self.invoiced("PO-7020")
+        self.run_.ledger = {}
+        self.assertEqual(self.run_.collect(), first)
+        # Read once more with the ledger kept, there is nothing new in them.
+        self.assertEqual(self.run_.collect(), {"new": [], "duplicates": []})
 
     def test_a_payment_missing_from_the_statement_is_not_paid(self):
         self.bank_behaves(behaviour="statement-gap")
