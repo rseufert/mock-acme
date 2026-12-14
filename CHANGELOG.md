@@ -48,6 +48,19 @@ says so where it does.
   mailboxes, and one that is read again changes nothing. **A mailbox is not
   emptied by this any more.** If you empty one yourself, save the ledger first,
   and know that a message that came in since the last read goes with the rest.
+- **A statement SAP did not post is not lost** ([#74]). `reconcile` took the
+  statements out of the bank's mailbox before it posted them, so one that SAP
+  refused, or did not answer about, was gone, and its payments stayed `accepted`
+  and claimed. Statements are now left there, and SAP is asked which ones it
+  holds: one it does not is posted by the next `reconcile`, in order, and one it
+  does is not posted twice. The ones after a statement SAP did not post wait for
+  it. An IDoc SAP took without posting counts as not posted, where it was
+  silently read as a statement that cleared nothing.
+- **`payment_run` leaves the bank's messages for whoever shares the mailbox**
+  ([#89]). It took the `pain.002`s and the statements of every other payment
+  program on the account. It now takes only NACHA return files. So a statement
+  another run posted is read for this one as well, and its record in
+  `Run.statements` has `already` true.
 
 ## [0.8.0] - 2026-12-14
 
@@ -591,5 +604,7 @@ These differ from the last copies the mocks carried.
 [#56]: https://github.com/rseufert/mock-acme/issues/56
 [#63]: https://github.com/rseufert/mock-acme/issues/63
 [#72]: https://github.com/rseufert/mock-acme/issues/72
+[#74]: https://github.com/rseufert/mock-acme/issues/74
 [#76]: https://github.com/rseufert/mock-acme/issues/76
 [#84]: https://github.com/rseufert/mock-acme/issues/84
+[#89]: https://github.com/rseufert/mock-acme/issues/89

@@ -77,7 +77,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
@@ -307,8 +307,9 @@ class Run:
     # What the bank said to the file itself when it refused it whole: the
     # reason code and the words with it, or two empty strings.
     refused: Tuple[str, str] = ("", "")
-    # One per camt.053 posted to SAP: its number, day, whether it adds up,
-    # what SAP cleared and could not place, and the FINSTA01 that was sent.
+    # One per statement: its number, day, whether it adds up, what SAP cleared
+    # and could not place, and the FINSTA01. `already` is true when SAP held it
+    # before this run read it, and `error` is there when SAP did not post it.
     statements: List[Dict] = field(default_factory=list)
     # What went wrong talking to either side, in words, rather than an
     # exception half way through a reconciliation.
@@ -824,8 +825,10 @@ class PaymentRun:
     def read_status(self, run: Run) -> None:
         """Match the bank's status reports to the run by MsgId, then EndToEndId.
 
-        Only `pain.002`s are collected, so the `camt` messages stay in the
-        mailbox for whatever reconciles the statement.
+        Read and left in the mailbox, as every message but a return file is:
+        `pay_invoices`, or another run, may share it, and what one took the
+        other would never hear (#89). So what was said of an earlier file is
+        read again, and only an item still `sent` is moved by it.
         """
         if self.nacha:
             self.read_acknowledgement(run)
@@ -875,12 +878,12 @@ class PaymentRun:
             % (code, run.msg_id, len(waiting), text))
 
     def read_status_reports(self, run: Run) -> None:
-        status, raw = call(self.bank, "GET", "/_mock/mailbox?raw&type=pain.002")
+        status, raw = call(self.bank, "GET", "/_mock/mailbox?raw&leave&type=pain.002")
         if status != 200:
             run.problems.append("the bank's mailbox %s, so no status report was read"
                                 % said(status, raw))
             return
-        by_reference = {i.reference: i for i in run.paying()}
+        by_reference = {i.reference: i for i in run.paying() if i.status == "sent"}
         for root in bank_documents(raw.decode("utf-8")):
             report = root[0]
             group = next(c for c in report if tag(c) == "OrgnlGrpInfAndSts")
@@ -922,12 +925,12 @@ class PaymentRun:
         entry's identification number - the supplier's invoice number - and
         whether it was accepted or rejected with a return code.
         """
-        status, raw = call(self.bank, "GET", "/_mock/mailbox?raw&type=nacha.ack")
+        status, raw = call(self.bank, "GET", "/_mock/mailbox?raw&leave&type=nacha.ack")
         if status != 200:
             run.problems.append("the bank's mailbox %s, so no acknowledgement was read"
                                 % said(status, raw))
             return
-        by_reference = {i.reference: i for i in run.paying()}
+        by_reference = {i.reference: i for i in run.paying() if i.status == "sent"}
         for ack in raw.decode("utf-8").split("ACKNOWLEDGEMENT ")[1:]:
             lines = [line.split() for line in ack.splitlines()]
             fields = {words[0]: words[1:] for words in lines if words}
@@ -956,17 +959,29 @@ class PaymentRun:
     def reconcile(self, run: Run) -> None:
         """Post every statement the bank has sent for the paying account.
 
-        Only statements are collected; a statement is the bank's record, a
+        Only statements are read; a statement is the bank's record, a
         `camt.054` is news. Oldest first, because SAP chains each statement to
         the one before it.
+
+        **Statements are left in the mailbox, and SAP is asked which it holds**
+        (#74). One SAP did not post is posted by the next `reconcile`, in this
+        process or another, and one it did post is not posted twice, even when
+        its answer was lost. When a statement is not posted, the ones after it
+        wait: a payment that came back must not reach SAP before the payment.
+
+        A statement SAP holds already that could be about this run, because it
+        is dated the run's day or later, is read for it from what SAP says it
+        did, and its record has `already` true.
 
         In NACHA mode the statement may be a `camt.053` or a BAI2 file, which
         is what a US bank sends an ACH account (mock-bank#57), and both are read into
         the same statement. The reason an ACH payment came back is in the
         bank's NACHA return file rather than on either statement, so that is
-        collected too, and a returned item is given its `R` code. The first
+        collected too, and a returned item is given its `R` code. That file is
+        taken out of the mailbox, because an entry on it names no file: left
+        there, an old return would be read as one of a later payment. The first
         mailbox that does not answer is the one problem recorded; what was
-        already collected is still posted.
+        already read is still posted.
         """
         # Before the return files are collected below, which takes them. A
         # mailbox that does not answer here will not answer for a statement.
@@ -979,7 +994,8 @@ class PaymentRun:
                  else STATEMENT_KINDS[:1])
         statements = []
         for kind in kinds:
-            status, raw = call(self.bank, "GET", "/_mock/mailbox?raw&type=" + kind)
+            status, raw = call(self.bank, "GET", "/_mock/mailbox?raw%s&type=%s"
+                               % ("" if kind == NACHA_RETURN else "&leave", kind))
             if status != 200:
                 run.problems.append("the bank's mailbox %s, so no %s was read"
                                     % (said(status, raw), WHAT[kind]))
@@ -1011,9 +1027,114 @@ class PaymentRun:
                     continue
                 statements.append(s)
         statements.sort(key=lambda s: (s["day"], int(s["number"] or 0)))
-        for statement in statements:
-            self.post_statement(run, statement)
+        self.post_statements(run, statements)
         self.refused_after_acceptance(run, late)
+
+    def post_statements(self, run: Run, statements: List[Dict]) -> None:
+        """Post the ones SAP does not hold, in order, up to the first it does
+        not take; and read for this run what SAP did with the ones it holds."""
+        done = {statement_key(r["finsta"]) for r in run.statements if "error" not in r}
+        tried = {statement_key(r["finsta"]) for r in run.statements if "error" in r}
+        waiting = []
+        for statement in statements:
+            key = statement_key(self.finsta_of(statement))
+            if key not in done:
+                done.add(key)       # one statement the bank sent twice is one
+                waiting.append((key, statement))
+        if not waiting:
+            return
+        try:
+            held = self.statements_in_sap()
+        except (urllib.error.URLError, OSError) as error:
+            self.not_posted(run, waiting[0][1], error)
+            self.name_the_waiting(run, [s for _, s in waiting[1:]])
+            return
+        reopened = {row.get("ACCOUNTINGDOCUMENT") for applied in held.values()
+                    for row in applied.get("REOPENED", [])}
+        for at, (key, statement) in enumerate(waiting):
+            if key in held:
+                if statement["day"] >= run.run_on.isoformat() or key in tried:
+                    self.read_posted(run, statement, held[key], reopened)
+            elif "error" in self.post_statement(run, statement):
+                self.name_the_waiting(run, [s for k, s in waiting[at + 1:] if k not in held])
+                return
+
+    def statements_in_sap(self) -> Dict[Tuple, Dict]:
+        """Every bank statement SAP has posted, by `statement_key`, with what
+        posting it did: SAP files both with the IDoc it arrived on."""
+        def read(path: str) -> Dict:
+            request = urllib.request.Request(self.sap.rstrip("/") + path,
+                                             headers={"Accept": "application/json"})
+            with urllib.request.urlopen(request) as response:
+                return json.loads(response.read())
+
+        held: Dict[Tuple, Dict] = {}
+        for row in read("/sap/bc/idoc?mestyp=FINSTA&limit=1000000")["results"]:
+            if row["status"] != "53" or row["direction"] != "2":
+                continue            # not posted, or not one SAP was sent
+            idoc = read("/sap/bc/idoc/%s" % row["docnum"])
+            key = statement_key(idoc["payload"])
+            if key:
+                # Newest first, so of two copies the first one posted is kept:
+                # that is the one that cleared anything.
+                held[key] = (idoc.get("APPLIED") or [{}])[0]
+        return held
+
+    def not_posted(self, run: Run, statement: Dict, error: Exception) -> Dict:
+        """The record of a statement SAP did not post, and the problem it is."""
+        number = statement["number"]
+        if isinstance(error, urllib.error.HTTPError):
+            why = "SAP refused statement %s: %d %s" % (
+                number, error.code, error.read().decode("utf-8", "replace")[:200])
+        elif isinstance(error, NotPosted):
+            why = "SAP took statement %s and did not post it: %s" % (number, error)
+        else:
+            why = unanswered("SAP", "statement %s was not posted" % number, error)
+        record = {"number": number, "date": statement["day"], "lines": statement["lines"],
+                  "adds_up": adds_up(statement), "finsta": self.finsta_of(statement),
+                  "error": why, "cleared": [], "reopened": [], "unprocessed": [],
+                  "findings": []}
+        self.keep(run, record)
+        run.problems.append(why)
+        return record
+
+    @staticmethod
+    def keep(run: Run, record: Dict) -> None:
+        """One record for each statement: a new one replaces an earlier failure."""
+        key = statement_key(record["finsta"])
+        run.statements[:] = [r for r in run.statements
+                             if "error" not in r or statement_key(r["finsta"]) != key]
+        run.statements.append(record)
+
+    @staticmethod
+    def name_the_waiting(run: Run, waiting: List[Dict]) -> None:
+        """Say which statements wait behind one SAP did not post."""
+        if waiting:
+            run.problems.append(
+                "so %s not posted either, and the next reconcile posts them in order"
+                % (", ".join("statement %s for %s" % (s["number"], s["day"]) for s in waiting)
+                   + (" was" if len(waiting) == 1 else " were")))
+
+    def read_posted(self, run: Run, statement: Dict, applied: Dict, reopened: set) -> Dict:
+        """What SAP did with a statement it was already sent, read for this run.
+
+        By another run, or by this one when the answer was lost. A document
+        SAP has reopened since keeps its register entry: the entry may be a
+        later payment's, and this statement is about the earlier one.
+        """
+        lines = statement["lines"]
+
+        def ours(row: Dict) -> bool:
+            # The line names the file it paid, and an invoice paid, returned
+            # and paid again has one line for each.
+            try:
+                sent_as = lines[int(row.get("LINE")) - 1].get("msg_id") or ""
+            except (TypeError, ValueError, IndexError):
+                return True
+            return sent_as in ("", NOT_PROVIDED, run.msg_id)
+
+        return self.settle(run, statement, applied, already=True, ours=ours,
+                           keep_held=reopened)
 
     def refused_after_acceptance(self, run: Run, late: Dict) -> None:
         """An item still accepted after every statement is posted, that the
@@ -1039,34 +1160,33 @@ class PaymentRun:
         BAI2 file its domestic account number."""
         return {self.company["iban"], self.company.get("company_id", "")} - {""}
 
+    def finsta_of(self, statement: Dict) -> str:
+        return self.finsta(statement["number"], statement["day"], statement["opening"],
+                           statement["closing"], statement["lines"], statement["currency"])
+
     def post_statement(self, run: Run, statement: Dict) -> Dict:
-        number, day = statement["number"], statement["day"]
-        opening, closing = statement["opening"], statement["closing"]
-        lines = statement["lines"]
-        moved = sum((signed(e["amount"], e["side"]) for e in lines), Decimal("0"))
-        record = {"number": number, "date": day, "lines": lines,
-                  "adds_up": opening + moved == closing,
-                  "finsta": self.finsta(number, day, opening, closing, lines,
-                                        statement["currency"])}
         try:
-            applied = self.session.post_idoc(record["finsta"])
-        except urllib.error.HTTPError as error:
+            applied = self.session.post_idoc(self.finsta_of(statement))
+        except (urllib.error.URLError, OSError, NotPosted) as error:
             # Recorded against the statement rather than raised: the ones
-            # already posted stay posted, and this one can be posted again.
-            applied = {}
-            record["error"] = "SAP refused statement %s: %d %s" % (
-                number, error.code, error.read().decode("utf-8", "replace")[:200])
-            run.problems.append(record["error"])
-        except (urllib.error.URLError, OSError) as error:
-            applied = {}
-            record["error"] = unanswered("SAP", "statement %s was not posted" % number,
-                                         error)
-            run.problems.append(record["error"])
-        record.update(cleared=applied.get("CLEARED", []),
-                      reopened=applied.get("REOPENED", []),
-                      unprocessed=applied.get("UNPROCESSED", []),
-                      findings=applied.get("FINDINGS", []))
-        run.statements.append(record)
+            # already posted stay posted, and this one is posted next time.
+            return self.not_posted(run, statement, error)
+        return self.settle(run, statement, applied)
+
+    def settle(self, run: Run, statement: Dict, applied: Dict, already: bool = False,
+               ours: Callable[[Dict], bool] = lambda row: True,
+               keep_held: Iterable[str] = ()) -> Dict:
+        """Record what SAP did with a statement, and move the run's items by it."""
+        number, day = statement["number"], statement["day"]
+        lines = statement["lines"]
+        record = {"number": number, "date": day, "lines": lines,
+                  "adds_up": adds_up(statement), "finsta": self.finsta_of(statement),
+                  "already": already,
+                  "cleared": applied.get("CLEARED", []),
+                  "reopened": applied.get("REOPENED", []),
+                  "unprocessed": applied.get("UNPROCESSED", []),
+                  "findings": applied.get("FINDINGS", [])}
+        self.keep(run, record)
 
         # Keyed on the accounting document, not the invoice number (mock-bank#171, mock-bank#164
         # item 5). An invoice number is a supplier's own sequence, so two
@@ -1093,10 +1213,11 @@ class PaymentRun:
             # run's claim off it. A register's entry has done its work too -
             # whichever run sent it, which is why this goes by SAP's document
             # number and not by this run's items.
-            if self.register and line.get("ACCOUNTINGDOCUMENT"):
+            if (self.register and line.get("ACCOUNTINGDOCUMENT")
+                    and line["ACCOUNTINGDOCUMENT"] not in keep_held):
                 self.register.release(line["ACCOUNTINGDOCUMENT"])
             item = attributed(line, "cleared")
-            if item is not None and item.status == "accepted":
+            if item is not None and item.status == "accepted" and ours(line):
                 item.status, item.reason = "cleared", line["CLEARINGDOCUMENT"]
         # A return is a credit on a later statement under the original
         # EndToEndId; SAP has reversed the clearing and the invoice is owed
@@ -1112,7 +1233,8 @@ class PaymentRun:
                     line["REVERSALDOCUMENT"])
         self.name_the_unplaced(run, record, lines)
         if not record["adds_up"]:
-            self.name_the_shortfall(run, number, day, opening + moved - closing)
+            self.name_the_shortfall(run, number, day, statement["opening"]
+                                    + moved_by(lines) - statement["closing"])
         return record
 
     def name_the_unplaced(self, run: Run, record: Dict, lines: List[Dict]):
@@ -1248,6 +1370,35 @@ class PaymentRun:
                 "</E1IDKU1></IDOC></FINSTA01>"
                 % (escape(number), day.replace("-", ""), escape(self.company["bic"]),
                    escape(iban), iban[:2], escape(currency), "".join(body)))
+
+
+def moved_by(lines: List[Dict]) -> Decimal:
+    return sum((signed(e["amount"], e["side"]) for e in lines), Decimal("0"))
+
+
+def adds_up(statement: Dict) -> bool:
+    return statement["opening"] + moved_by(statement["lines"]) == statement["closing"]
+
+
+def statement_key(finsta: str) -> Tuple:
+    """What tells one posted statement from another: its account, number and
+    day, and its opening and closing balance, read off the `FINSTA01`.
+
+    The balances as well, because a bank may begin its numbers again. An empty
+    tuple for an IDoc that is not XML, which nothing here sent.
+    """
+    try:
+        root = ET.fromstring(finsta)
+    except ET.ParseError:
+        return ()
+
+    def text(name: str) -> str:
+        return (root.findtext(".//" + name) or "").strip()
+
+    sums = {(e.findtext("MOAQUAL") or "").strip(): (e.findtext("MOABETR") or "").strip()
+            for e in root.iter("E1IDPU5")}
+    return (text("FIIKONTO"), text("BGMREF"), text("DATUM"),
+            sums.get("019", ""), sums.get("021", ""))
 
 
 def camt_statements(text: str) -> List[Dict]:
@@ -1455,19 +1606,29 @@ def nacha_return_reasons(text: str) -> Dict[str, str]:
 
 def refused_transactions(text: str) -> Dict[Tuple[str, str], Tuple[str, str]]:
     """Every payment a run of `pain.002`s rejects, by the file it was in and
-    its `EndToEndId`: its reason code and the words with it."""
-    refused = {}
+    its `EndToEndId`: its reason code and the words with it.
+
+    The reports stay in the mailbox, so the bank's last word on a payment is
+    the one that counts. A file refused as `DUPL` is a copy, and says nothing
+    about the payments in the first one."""
+    refused: Dict[Tuple[str, str], Tuple[str, str]] = {}
     for root in bank_documents(text):
         report = root[0]
         group = next((c for c in report if tag(c) == "OrgnlGrpInfAndSts"), None)
         if group is None:
             continue
         msg_id = child_text(group, "OrgnlMsgId")
+        if child_text(group, "GrpSts") == "RJCT" and any(
+                tag(e) == "Cd" and e.text == "DUPL" for e in group.iter()):
+            continue
         for transaction in (e for e in report.iter() if tag(e) == "TxInfAndSts"):
+            key = (msg_id, child_text(transaction, "OrgnlEndToEndId"))
             if child_text(transaction, "TxSts") == "RJCT":
-                refused[(msg_id, child_text(transaction, "OrgnlEndToEndId"))] = (
+                refused[key] = (
                     child_text(transaction, "StsRsnInf", "Rsn", "Cd"),
                     child_text(transaction, "StsRsnInf", "AddtlInf"))
+            elif child_text(transaction, "TxSts") in ACCEPTED:
+                refused.pop(key, None)
     return refused
 
 
@@ -1581,6 +1742,10 @@ def balance(statement, code: str) -> Decimal:
     return Decimal("0")
 
 
+class NotPosted(Exception):
+    """An IDoc SAP took and did not post."""
+
+
 class SapSession:
     """Writes to SAP: an X-CSRF-Token fetched once, and the session it belongs to."""
 
@@ -1606,8 +1771,15 @@ class SapSession:
             return response.read()
 
     def post_idoc(self, xml: str) -> Dict:
-        """Post an inbound IDoc; what posting it applied, as SAP says."""
+        """Post an inbound IDoc; what posting it applied, as SAP says.
+
+        A 201 is SAP having the IDoc, and only status 53 is SAP having posted
+        it. Any other is `NotPosted`, with SAP's words.
+        """
         receipt = json.loads(self.write("POST", "/sap/bc/idoc/idoc_xml", xml,
                                         "application/xml"))
+        if receipt.get("STATUS") != "53":
+            raise NotPosted("IDoc %s is in status %s: %s" % (
+                receipt.get("DOCNUM"), receipt.get("STATUS"), receipt.get("STATUS_TEXT", "")))
         applied = receipt.get("APPLIED") or [{}]
         return applied[0]
