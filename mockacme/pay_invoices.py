@@ -214,7 +214,7 @@ class PayInvoices:
                     continue
                 self.ledger[key] = {"invoice": asdict(invoice), "status": "open",
                                     "problem": "", "msg_id": "", "settles_on": "",
-                                    "booked_on": "", "refusals": 0}
+                                    "booked_on": "", "refusals": 0, "came_back": ""}
                 new.append(key)
         return {"new": new, "duplicates": duplicates}
 
@@ -414,7 +414,10 @@ class PayInvoices:
         day = child_text(statement, "FrToDt", "FrDtTm")[:10]
         for entry in entries(statement):
             record = self.record_for(entry["msg_id"], entry["end_to_end_id"])
-            if record is None:
+            if record is None or record.get("came_back") == entry["msg_id"]:
+                # Not ours, or a payment whose return has been read. A statement
+                # read a second time must not count that return again: the next
+                # payment's MsgId is made from how many there were.
                 continue
             if entry["side"] == "CRDT" and entry["returned_for"]:
                 # The payment came back (a pacs.004): the invoice is owed
@@ -422,6 +425,7 @@ class PayInvoices:
                 # supplier's bank return it will make it return it again.
                 self.reopen(record, "returned on %s: %s"
                             % (entry["booked_on"], entry["returned_for"]))
+                record["came_back"] = entry["msg_id"]
                 continue
             if record["status"] == "paid":
                 continue
