@@ -1497,6 +1497,36 @@ class WhenSomethingAnswersBadly(MocksCase):
         first.reconcile(Run(self.today, "R3"))
         self.assertEqual([e["msg_id"] for e in register.entries.values()], [second.msg_id])
 
+    def test_a_later_payments_own_clearing_read_back_does_free_it(self):
+        """The same, and the second payment's statement is the one SAP posted
+        without answering: the reopening before it keeps nothing held."""
+        control(BANK, "PATCH", "/_mock/accounts/ACME", {
+            "behaviour": "return-later",
+            "parameters": {"end_to_end_id": "GLX-4711", "days": 3, "reason": CLOSED}})
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        register = Register()
+        payments = PaymentRun(SAP, BANK, ACME, MODE, register=register)
+        first = payments.run(self.today, "R1")
+        day = self.days_on(10)
+        payments.reconcile(first)
+        self.assertEqual(first.items[0].status, "returned")
+        second = payments.run(day, "R2")
+        self.days_on(12)
+        real, lost = payments.session.post_idoc, []
+
+        def post_idoc(xml):
+            applied = real(xml)
+            if applied.get("CLEARED") and not lost:
+                lost.append(xml)
+                raise urllib.error.URLError("timed out")
+            return applied
+
+        with unittest.mock.patch.object(payments.session, "post_idoc", post_idoc):
+            payments.reconcile(second)
+        self.assertEqual((len(lost), len(register.entries)), (1, 1))
+        payments.reconcile(second)
+        self.assertEqual((second.items[0].status, register.entries), ("cleared", {}))
+
     def test_an_idoc_sap_took_and_did_not_post_is_not_posted(self):
         self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
         run = self.payments.run(self.today, "R1")

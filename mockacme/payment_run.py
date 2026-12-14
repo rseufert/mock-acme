@@ -1049,19 +1049,21 @@ class PaymentRun:
             self.not_posted(run, waiting[0][1], error)
             self.name_the_waiting(run, [s for _, s in waiting[1:]])
             return
-        reopened = {row.get("ACCOUNTINGDOCUMENT") for applied in held.values()
-                    for row in applied.get("REOPENED", [])}
         for at, (key, statement) in enumerate(waiting):
             if key in held:
                 if statement["day"] >= run.run_on.isoformat() or key in tried:
-                    self.read_posted(run, statement, held[key], reopened)
+                    self.read_posted(run, statement, held[key], {
+                        row.get("ACCOUNTINGDOCUMENT") for other in held.values()
+                        if other["DOCNUM"] >= held[key]["DOCNUM"]
+                        for row in other.get("REOPENED", [])})
             elif "error" in self.post_statement(run, statement):
                 self.name_the_waiting(run, [s for k, s in waiting[at + 1:] if k not in held])
                 return
 
     def statements_in_sap(self) -> Dict[Tuple, Dict]:
         """Every bank statement SAP has posted, by `statement_key`, with what
-        posting it did: SAP files both with the IDoc it arrived on."""
+        posting it did: SAP files both with the IDoc it arrived on, whose
+        number is added as `DOCNUM` and says in what order they were posted."""
         def read(path: str) -> Dict:
             request = urllib.request.Request(self.sap.rstrip("/") + path,
                                              headers={"Accept": "application/json"})
@@ -1077,7 +1079,7 @@ class PaymentRun:
             if key:
                 # Newest first, so of two copies the first one posted is kept:
                 # that is the one that cleared anything.
-                held[key] = (idoc.get("APPLIED") or [{}])[0]
+                held[key] = dict((idoc.get("APPLIED") or [{}])[0], DOCNUM=row["docnum"])
         return held
 
     def not_posted(self, run: Run, statement: Dict, error: Exception) -> Dict:
@@ -1119,8 +1121,8 @@ class PaymentRun:
         """What SAP did with a statement it was already sent, read for this run.
 
         By another run, or by this one when the answer was lost. A document
-        SAP has reopened since keeps its register entry: the entry may be a
-        later payment's, and this statement is about the earlier one.
+        SAP has reopened since (`reopened`) keeps its register entry: the entry
+        may be a later payment's, and this statement is about the earlier one.
         """
         lines = statement["lines"]
 
