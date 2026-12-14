@@ -46,8 +46,8 @@ says so where it does.
   stopped before its ledger was saved lost what they said: a returned payment
   stayed `paid`, and a refused one `submitted`. Messages are now left in both
   mailboxes, and one that is read again changes nothing. **A mailbox is not
-  emptied by this any more.** Empty it yourself, once the ledger is saved, if
-  you want it short.
+  emptied by this any more.** If you empty one yourself, save the ledger first,
+  and know that a message that came in since the last read goes with the rest.
 
 ## [0.8.0] - 2026-12-14
 
