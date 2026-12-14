@@ -24,6 +24,10 @@ Things it gets right that are easy to get wrong:
 - **Sent is not received.** A bank that does not answer may or may not have
   the file. The invoice is *unanswered*, and the next run sends it again,
   which is safe for the same reason.
+- **Nothing is taken out of a mailbox.** Both are read and left as they are,
+  because taking a message says it has been dealt with, and it has not until
+  the ledger is saved. A run that stops before then reads it again. So every
+  message can be read any number of times, and counts once.
 - **A return reopens what the statement paid.** A payment the supplier's bank
   sends back shows up days later as a credit on the statement, under the same
   `EndToEndId`. The invoice is owed again, and nothing else will say so.
@@ -198,23 +202,28 @@ class PayInvoices:
     # -- 1. collect ---------------------------------------------------------
 
     def collect(self) -> Dict[str, List[str]]:
-        """Take the supplier's invoices out of the EDI mailbox.
+        """Read the supplier's invoices in the EDI mailbox, and leave them there.
 
         A supplier with a retry bug sends the same invoice twice; it is keyed
-        on supplier and number, so the second copy is noted and ignored.
+        on supplier and number, so the second copy is noted and ignored. The
+        same message read again is not a copy, and is told by its id.
         """
-        status, raw = call(self.edi, "GET", "/_mock/mailbox?partner=%s&kind=invoice"
+        status, raw = call(self.edi, "GET", "/_mock/mailbox?partner=%s&kind=invoice&leave"
                            % self.company["id"])
         new, duplicates = [], []
         for message in json.loads(raw or b"[]") if status == 200 else []:
             for invoice in read_invoices(message["payload"]):
                 key = "%s/%s" % (invoice.supplier, invoice.number)
                 if key in self.ledger:
-                    duplicates.append(key)
+                    seen = self.ledger[key].setdefault("read_from", [])
+                    if message["id"] not in seen:
+                        seen.append(message["id"])
+                        duplicates.append(key)
                     continue
                 self.ledger[key] = {"invoice": asdict(invoice), "status": "open",
                                     "problem": "", "msg_id": "", "settles_on": "",
-                                    "booked_on": "", "refusals": 0, "came_back": ""}
+                                    "booked_on": "", "refusals": 0, "came_back": "",
+                                    "read_from": [message["id"]]}
                 new.append(key)
         return {"new": new, "duplicates": duplicates}
 
@@ -342,8 +351,12 @@ class PayInvoices:
         return None
 
     def reconcile(self) -> None:
-        """Read everything the bank has sent, status reports before statements."""
-        status, raw = call(self.bank, "GET", "/_mock/mailbox?raw")
+        """Read everything the bank has sent, status reports before statements.
+
+        All of it, every time, and it is left in the mailbox: what a run read
+        and did not live to save is there for the next one (#84).
+        """
+        status, raw = call(self.bank, "GET", "/_mock/mailbox?raw&leave")
         documents = list(bank_documents(raw.decode("utf-8"))) if status == 200 else []
         for root in (d for d in documents if tag(d[0]) == "CstmrPmtStsRpt"):
             self.read_status_report(root[0])

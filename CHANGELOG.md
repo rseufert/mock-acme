@@ -41,6 +41,13 @@ says so where it does.
 - **An invoice the bank refused can be paid the same day it is put right**
   ([#76]). The new payment had the refused one's `MsgId`, so the bank took it
   for a copy and it stayed `submitted`.
+- **What `pay_invoices` read just before a crash is read again** ([#84]). It
+  emptied the bank's mailbox and the supplier's as it read them, so a run that
+  stopped before its ledger was saved lost what they said: a returned payment
+  stayed `paid`, and a refused one `submitted`. Messages are now left in both
+  mailboxes, and one that is read again changes nothing. **A mailbox is not
+  emptied by this any more.** If you empty one yourself, save the ledger first,
+  and know that a message that came in since the last read goes with the rest.
 
 ## [0.8.0] - 2026-12-14
 
@@ -585,3 +592,4 @@ These differ from the last copies the mocks carried.
 [#63]: https://github.com/rseufert/mock-acme/issues/63
 [#72]: https://github.com/rseufert/mock-acme/issues/72
 [#76]: https://github.com/rseufert/mock-acme/issues/76
+[#84]: https://github.com/rseufert/mock-acme/issues/84
