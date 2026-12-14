@@ -206,8 +206,10 @@ It has other edges:
 - A run's identification is one to six characters, which is SAP's own limit.
   A longer one is refused before anything is selected.
 - When the bank refuses a payment and SAP cannot then be reached, the claim
-  stays on the item and no run selects it. The run says so as a problem, and a
-  person has to take the claim off.
+  stays on the item and the run says so as a problem. The next run reads the
+  refusal again and takes the claim off. In NACHA mode it does not, because
+  the refusal is in the acknowledgement and not in a return file, and a person
+  has to.
 - A payment the bank accepted and then refused when it was to settle, because
   the paying account closed in between, is read from the bank's second
   `pain.002`, or in NACHA mode from its return file, and the item is
@@ -221,7 +223,15 @@ It has other edges:
   run that took them would take them from the run they are about. mock-bank
   answers a mailbox read by handing over what it lists, so anything else that
   collects from ACME's mailbox first, a test's own check among them, leaves
-  nothing to read.
+  nothing to read. `payment_run` itself takes only the NACHA return files, when
+  it reconciles.
+- Statements stay in the mailbox too, and SAP is asked which of them it holds:
+  one is the same when its account, number, day and two balances are. One SAP
+  does not post is posted by the next `reconcile`, and the ones after it wait
+  behind it, so a statement SAP will never take holds up the account until a
+  person posts it. Asking reads every statement SAP has, one request each. It
+  is two requests and not one, so two processes reconciling at the same moment
+  can both post a statement.
 - `Register`, the run's own record from before SAP could hold this, is still
   accepted and no longer needed. Passing one means two records of one fact:
   whoever posts the statements has to be given the same register, or its entry

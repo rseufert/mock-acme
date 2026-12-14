@@ -897,7 +897,11 @@ class ASecondRunBeforeTheStatement(StatementCase):
         self.payments.run(self.monday, "R1")
         again = self.another().run(self.monday, "R1")
         self.assertTrue(again.duplicate)
-        self.assertEqual([i.status for i in again.items], ["sent"])
+        # What the bank said of the first file is still in the mailbox (#89).
+        self.assertEqual([i.status for i in again.items], ["accepted"])
+        # The refusal of the copy is there too, and frees nothing.
+        self.assertEqual([i.status for i in self.another().run(self.monday, "R2").items],
+                         ["skipped"])
         self.advance(self.monday + datetime.timedelta(days=1))
         self.assertEqual(self.spent(before), 119000)
 
@@ -925,7 +929,7 @@ class ASecondRunBeforeTheStatement(StatementCase):
         self.assertEqual([(i.status, i.reason) for i in second.items],
                          [("rejected", CLOSED)])
 
-    def test_a_refusal_sap_was_not_told_of_is_said_and_the_item_stays_held(self):
+    def test_a_refusal_sap_was_not_told_of_is_said_and_read_by_the_next_run(self):
         self.sap.invoice(INITECH, "INI-2026-17", "595.00")
         self.advance(self.monday)
         taking_off = self.payments.write_claim
@@ -941,8 +945,17 @@ class ASecondRunBeforeTheStatement(StatementCase):
         [said] = first.problems
         self.assertIn("INI-2026-17", said)
         self.assertIn("still marked in SAP as in payment with run R1", said)
-        self.assertEqual([i.status for i in self.another().run(self.monday, "R2").items],
-                         ["skipped"])
+        self.assertEqual(self.claim("INI-2026-17")[0], "R1")
+        second = self.another().run(self.monday, "R2")
+        if NACHA:
+            # The acknowledgement that refused it is not a return file.
+            self.assertEqual([i.status for i in second.items], ["skipped"])
+            return
+        # The refusal is still in the mailbox: the claim comes off, and the
+        # invoice is sent again and refused again.
+        self.assertEqual([i.status for i in second.items], ["rejected"])
+        self.assertIn("so that run's claim was taken off", second.problems[0])
+        self.assertEqual(self.claim("INI-2026-17"), ("", ""))
 
     def test_a_payment_that_came_back_is_paid_again_by_the_next_run(self):
         control(BANK, "PATCH", "/_mock/accounts/ACME", {
@@ -1382,6 +1395,171 @@ class WhenSomethingAnswersBadly(MocksCase):
         self.payments.reconcile(run)
         self.assertIn("503", run.statements[0]["error"])
         self.assertEqual(run.problems, [run.statements[0]["error"]])
+
+    def sap_fails_once(self, status=503):
+        control(SAP, "POST", "/_mock/faults", {"method": "POST", "match": "/sap/bc/idoc",
+                                               "status": status, "count": 1})
+
+    def finstas(self):
+        return [i for i in control(SAP, "GET", "/sap/bc/idoc?mestyp=FINSTA")["results"]
+                if i["status"] == "53"]
+
+    def days_on(self, days):
+        day = self.today + datetime.timedelta(days=days)
+        control(BANK, "POST", "/_mock/advance?to=%s" % day.isoformat())
+        return day
+
+    def cleared_after_a_failure(self, again):
+        """Paid, SAP fails the first statement, and `again` reconciles after."""
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        run = self.payments.run(self.today, "R1")
+        self.days_on(5)         # more than one statement waits
+        self.sap_fails_once()
+        self.payments.reconcile(run)
+        self.assertEqual(self.finstas(), [], "the later ones wait for the first")
+        self.assertEqual(len(run.statements), 1)
+        self.assertIn("the next reconcile posts them in order", run.problems[-1])
+        self.assertEqual(run.items[0].status, "accepted")
+        again(run)
+        self.assertEqual(run.items[0].status, "cleared", run.problems)
+        self.assertFalse([s for s in run.statements if "error" in s])
+        days = [s["date"] for s in run.statements]
+        self.assertEqual(days, sorted(days))
+        self.assertEqual([s["findings"] for s in run.statements if s["findings"]], [])
+        self.assertEqual(len(self.finstas()), len(run.statements))
+
+    def test_a_statement_sap_refused_is_posted_by_the_next_reconcile(self):
+        """#74: it was taken out of the mailbox, and gone."""
+        self.cleared_after_a_failure(self.payments.reconcile)
+
+    def test_and_by_another_process(self):
+        self.cleared_after_a_failure(PaymentRun(SAP, BANK, ACME, MODE).reconcile)
+
+    def test_a_statement_is_posted_once_however_often_it_is_read(self):
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        run = self.payments.run(self.today, "R1")
+        self.days_on(5)
+        self.payments.reconcile(run)
+        posted, seen = len(self.finstas()), len(run.statements)
+        self.assertGreater(posted, 1)
+        for _ in range(2):
+            self.payments.reconcile(run)
+        PaymentRun(SAP, BANK, ACME, MODE).reconcile(Run(self.today, "R2"))
+        self.assertEqual((len(self.finstas()), len(run.statements)), (posted, seen))
+        self.assertEqual((run.items[0].status, run.problems), ("cleared", []))
+
+    def test_a_statement_sap_posted_without_answering_is_read_back(self):
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        run = self.payments.run(self.today, "R1")
+        self.days_on(5)
+        real, lost = self.payments.session.post_idoc, []
+
+        def post_idoc(xml):
+            applied = real(xml)
+            if applied.get("CLEARED") and not lost:
+                lost.append(xml)
+                raise urllib.error.URLError("timed out")
+            return applied
+
+        with unittest.mock.patch.object(self.payments.session, "post_idoc", post_idoc):
+            self.payments.reconcile(run)
+        self.assertEqual((len(lost), run.items[0].status), (1, "accepted"))
+        self.payments.reconcile(run)
+        self.assertEqual(run.items[0].status, "cleared")
+        self.assertEqual([s["already"] for s in run.statements if s["cleared"]], [True])
+        self.assertEqual(len(self.finstas()), len(run.statements))
+
+    def test_a_statement_another_run_posted_is_read_for_this_one(self):
+        """#89: whichever reconciled first took the statement from the other."""
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        run = self.payments.run(self.today, "R1")
+        self.days_on(5)
+        PaymentRun(SAP, BANK, ACME, MODE).reconcile(Run(self.today, "R2"))
+        posted = len(self.finstas())
+        self.payments.reconcile(run)
+        self.assertEqual((run.items[0].status, len(self.finstas())), ("cleared", posted))
+
+    def test_an_old_statement_read_again_does_not_free_a_later_payment(self):
+        """Paid, returned and paid again: the first clearing, read once more,
+        is about the first payment."""
+        control(BANK, "PATCH", "/_mock/accounts/ACME", {
+            "behaviour": "return-later",
+            "parameters": {"end_to_end_id": "GLX-4711", "days": 3, "reason": CLOSED}})
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        register = Register()
+        first = PaymentRun(SAP, BANK, ACME, MODE, register=register)
+        run = first.run(self.today, "R1")
+        day = self.days_on(10)
+        first.reconcile(run)
+        self.assertEqual((run.items[0].status, register.entries), ("returned", {}))
+        second = PaymentRun(SAP, BANK, ACME, MODE, register=register).run(day, "R2")
+        self.assertEqual(second.items[0].status, "accepted")
+        first.reconcile(Run(self.today, "R3"))
+        self.assertEqual([e["msg_id"] for e in register.entries.values()], [second.msg_id])
+
+    def test_a_later_payments_own_clearing_read_back_does_free_it(self):
+        """The same, and the second payment's statement is the one SAP posted
+        without answering: the reopening before it keeps nothing held."""
+        control(BANK, "PATCH", "/_mock/accounts/ACME", {
+            "behaviour": "return-later",
+            "parameters": {"end_to_end_id": "GLX-4711", "days": 3, "reason": CLOSED}})
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        register = Register()
+        payments = PaymentRun(SAP, BANK, ACME, MODE, register=register)
+        first = payments.run(self.today, "R1")
+        day = self.days_on(10)
+        payments.reconcile(first)
+        self.assertEqual(first.items[0].status, "returned")
+        second = payments.run(day, "R2")
+        self.days_on(12)
+        real, lost = payments.session.post_idoc, []
+
+        def post_idoc(xml):
+            applied = real(xml)
+            if applied.get("CLEARED") and not lost:
+                lost.append(xml)
+                raise urllib.error.URLError("timed out")
+            return applied
+
+        with unittest.mock.patch.object(payments.session, "post_idoc", post_idoc):
+            payments.reconcile(second)
+        self.assertEqual((len(lost), len(register.entries)), (1, 1))
+        payments.reconcile(second)
+        self.assertEqual((second.items[0].status, register.entries), ("cleared", {}))
+
+    def test_an_idoc_sap_took_and_did_not_post_is_not_posted(self):
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        run = self.payments.run(self.today, "R1")
+        self.days_on(5)
+        with unittest.mock.patch.object(self.payments.session, "write", return_value=json.dumps(
+                {"DOCNUM": "1", "STATUS": "51", "STATUS_TEXT": "period closed"})):
+            self.payments.reconcile(run)
+        self.assertIn("did not post it: IDoc 1 is in status 51: period closed",
+                      run.statements[0]["error"])
+        self.payments.reconcile(run)
+        self.assertEqual(run.items[0].status, "cleared")
+
+    def test_sap_not_saying_what_it_holds_posts_nothing(self):
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        run = self.payments.run(self.today, "R1")
+        self.days_on(5)
+        control(SAP, "POST", "/_mock/faults", {"method": "GET", "match": "/sap/bc/idoc",
+                                               "status": 503, "count": 1})
+        self.payments.reconcile(run)
+        self.assertEqual(self.finstas(), [])
+        self.assertIn("503", run.statements[0]["error"])
+        self.payments.reconcile(run)
+        self.assertEqual(run.items[0].status, "cleared")
+
+    def test_what_a_run_reads_is_left_for_whoever_shares_the_mailbox(self):
+        """#89: `pay_invoices` reads the same mailbox, and heard nothing."""
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        run = self.payments.run(self.today, "R1")
+        self.days_on(5)
+        self.payments.reconcile(run)
+        left = {".".join(m["type"].split(".")[:2])
+                for m in control(BANK, "GET", "/_mock/mailbox?leave")}
+        self.assertLessEqual({"nacha.ack"} if NACHA else {"pain.002", "camt.053"}, left)
 
     def test_a_bank_that_answers_with_an_error_is_a_problem_not_silence(self):
         self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
