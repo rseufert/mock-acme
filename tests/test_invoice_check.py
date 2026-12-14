@@ -182,7 +182,8 @@ class SupplierInvoices(unittest.TestCase):
         baseline = sap_date(invoice["DueCalculationBaseDate"])
         self.assertEqual(sap_date(item["NetDueDate"]),
                          baseline + datetime.timedelta(days=30))
-        self.assertEqual(invoice["PaymentTerms"], "NT30")
+        self.assertEqual(invoice["NetPaymentDays"], 30)
+        self.assertEqual(invoice["PaymentTerms"], "", "days were sent, and no key")
 
     def test_short_shipment_billed_as_shipped_is_posted(self):
         # Checking the invoice against the PO quantity would block this one.
@@ -445,6 +446,27 @@ class ASupplierThatChargesTax(unittest.TestCase):
         self.assertEqual(booked, [("K", "", Decimal("1353.13")),
                                   ("S", "0000154000", Decimal("103.13")),
                                   ("S", "0000400000", Decimal("1250.00"))])
+
+
+class TheTermsAnInvoiceGives(unittest.TestCase):
+    """The net days as SAP reads them, with no mock involved (mock-sap#215)."""
+
+    def idoc(self, net_days):
+        invoice = read_810(ReadingTaxFromAnInvoice.INVOICE % "")
+        return invoic_idoc(dict(invoice, net_days=net_days), ReadingTaxFromAnInvoice.PO)
+
+    def test_the_days_go_as_the_supplier_sent_them(self):
+        """14 has no key in a short table, and went as payable at once."""
+        for days in (0, 14, 30):
+            idoc = self.idoc(days)
+            self.assertIn("<E1EDK18><QUALF>003</QUALF><TAGE>%d</TAGE></E1EDK18>" % days, idoc)
+            self.assertNotIn("ZTERM", idoc)
+
+    def test_an_invoice_that_gives_no_days_sends_no_terms(self):
+        self.assertNotIn("E1EDK18", self.idoc(None))
+
+    def test_a_due_date_before_the_invoice_is_due_at_once(self):
+        self.assertIn("<TAGE>0</TAGE>", self.idoc(-5))
 
 
 class ReadingTaxFromAnInvoice(unittest.TestCase):
