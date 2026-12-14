@@ -324,7 +324,7 @@ class EInvoices:
             self.known[invoice["number"]] = {
                 "invoice": invoice, "answerable": sent["specification"] == "peppol",
                 "said": said, "responses": len(heard), "resumed": bool(said),
-                "accounting_document": "", "paid": False,
+                "accounting_document": "", "paid": False, "owed": None, "sent": False,
                 # Only an invoice nothing was decided of is matched: one that
                 # was accepted, rejected or queried before stays as it was.
                 "waiting": said in ([], ["AB"])}
@@ -355,6 +355,8 @@ class EInvoices:
 
         A response the supplier's side refuses is an `HTTPError`, raised to
         the caller: it means the response was wrong, and it is not said again.
+        One it did not take, with a 5xx or no answer at all, is raised too, and
+        said by the next run.
         """
         results = self.collect()
         waiting = [known for known in self.known.values() if known["waiting"]]
@@ -373,24 +375,55 @@ class EInvoices:
                 decided.append((known, result))
             elif not any(kept is invoice for kept, _unanswered in self.check.pending):
                 self.check.pending.append((invoice, False))
-        # `InvoiceCheck.run` returns a result for each invoice it had pending,
-        # in order, and then for any it collected itself.
-        pending = list(self.check.pending)
-        checked = self.check.run()
-        result_of = {id(invoice): result
-                     for (invoice, _unanswered), result in zip(pending, checked)}
+        # Sent to SAP by an earlier run, with no answer: SAP may hold it.
         for known in waiting:
-            result = result_of.get(id(known["invoice"]))
-            if result is not None and result["status"] != "waiting":
-                decided.append((known, result))
-        results += checked
+            known["sent"] = any(kept is known["invoice"] and unanswered
+                                for kept, unanswered in self.check.pending)
+        self.check.decided = []
+        try:
+            results += self.check.run()
+        finally:
+            # What was decided before anything went wrong is decided: SAP may
+            # hold it, and an invoice checked twice is a duplicate of itself.
+            result_of = {id(invoice): result for invoice, result in self.check.decided}
+            for known in waiting:
+                result = result_of.get(id(known["invoice"]))
+                if result is not None and result["status"] != "waiting":
+                    decided.append((known, result))
+            self.settle(decided)
+        # Said only once all of them are settled, so that a supplier's side
+        # that does not answer about one leaves none of the others undecided.
+        failed = None
+        for number, known in self.known.items():
+            if known["owed"]:
+                try:
+                    self.say_owed(number)
+                except (urllib.error.URLError, OSError) as error:
+                    failed = failed or error
+        if failed:
+            raise failed
+        for known, result in decided:
+            result["said"] = list(known["said"])
+        return results
+
+    def settle(self, decided: List[Tuple[dict, dict]]) -> None:
+        """Write down what the check decided, and what that has us say."""
         for known, result in decided:
             known["waiting"] = False
             known["accounting_document"] = result.get("accounting_document", "")
             number = known["invoice"]["number"]
             told = tuple(p for p in result["problems"] if reason_for(p))
-            if (known["resumed"] and result["status"] == "blocked"
-                    and any(HELD_BY_SAP in p for p in result["problems"])):
+            held = result["status"] == "blocked" and any(
+                HELD_BY_SAP in p for p in result["problems"])
+            if known["sent"] and held:
+                # SAP never answered when an earlier run sent it, and holds it:
+                # most likely that is the one. Nothing here can be sure, and
+                # an invoice that is to be paid is not to be rejected.
+                result["problems"].append(
+                    "SAP did not answer when invoice %s was sent on an earlier run, which "
+                    "may be what posted it; the supplier was told nothing" % number)
+                told = ()
+            elif known["resumed"] and held:
                 # Acknowledged by an earlier process, and SAP holds it. That
                 # process may have posted it and stopped before saying so, or
                 # it may be a copy of one that came another way; nothing here
@@ -400,13 +433,24 @@ class EInvoices:
                     "what posted it; the supplier was told nothing" % number)
                 told = ()
             if result["status"] == "posted":
-                self.say(number, "AP")
+                known["owed"] = ("AP", ())
             elif result["status"] == "blocked" and told:
                 # Rejected if any reason is one only a new invoice cures.
                 rejected = any(reason_for(p)[1] == "RE" for p in told)
-                self.say(number, "RE" if rejected else "UQ", told)
-            result["said"] = list(known["said"])
-        return results
+                known["owed"] = ("RE" if rejected else "UQ", told)
+
+    def say_owed(self, number: str) -> None:
+        """Say what an invoice's supplier is still to be told. Kept to be said
+        on the next run when their side did not take it: no answer, or a 5xx."""
+        known = self.known[number]
+        code, problems = known["owed"]
+        try:
+            self.say(number, code, problems)
+        except urllib.error.HTTPError as error:
+            if error.code < 500:
+                known["owed"] = None
+            raise
+        known["owed"] = None
 
     # -- paid ---------------------------------------------------------------------------
 
