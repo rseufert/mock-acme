@@ -8,7 +8,12 @@ says so where it does.
 
 ## [Unreleased]
 
-Nothing yet.
+### Changed
+
+- **Building the package from source takes Python 3.9 or later.** The licence
+  is written the new way in `pyproject.toml`, as an SPDX expression, which
+  setuptools reads from version 77, and that version needs 3.9. The old way
+  stops being read on 18 February 2027. The wheel on PyPI still installs on 3.8.
 
 ## [0.8.0] - 2026-12-14
 

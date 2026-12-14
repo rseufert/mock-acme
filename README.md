@@ -91,6 +91,10 @@ python3 -m pip install -e ".[test]"
 python3 -m unittest discover -s tests -t . -v
 ```
 
+Installing from a checkout builds the package, and that takes Python 3.9 or
+later. On 3.8, install the mocks by name and leave out this package: the tests
+read it from the checkout.
+
 That is the whole arrangement. Importing `tests` starts the four mocks, each on
 a port the operating system chose, and stops them afterwards.
 [`tests/__init__.py`](tests/__init__.py) says how to point the tests at a mock

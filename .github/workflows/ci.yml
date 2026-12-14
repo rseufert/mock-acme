@@ -62,7 +62,16 @@ jobs:
       # The released mocks, from PyPI: what a reader who follows the README
       # gets. `tests/__init__.py` starts them.
       - name: Install the mocks
+        if: matrix.python != '3.8'
         run: python -m pip install -e ".[test]"
+      # Building the package takes setuptools 77, and that needs Python 3.9. So
+      # for 3.8 the system's Python builds the wheel and 3.8 installs it, which
+      # is what somebody on 3.8 gets from PyPI.
+      - name: Install the mocks, and this package as a wheel another Python built
+        if: matrix.python == '3.8'
+        run: |
+          /usr/bin/python3 -m pip wheel --no-deps -w /tmp/built .
+          python -m pip install "$(ls /tmp/built/*.whl)[test]"
       - name: Say which mocks these are
         run: python -m pip list
       - name: Run the tests against the released mocks
