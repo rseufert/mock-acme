@@ -10,8 +10,11 @@ import datetime
 import json
 import os
 import unittest
+import unittest.mock
 import urllib.request
 
+from mockacme import pay_invoices
+from mockacme.bank_messages import NO_ANSWER
 from mockacme.pay_invoices import PayInvoices, call
 
 EDI = os.environ.get("EDI_URL", "http://127.0.0.1:8080")
@@ -114,7 +117,8 @@ class PayingSupplierInvoices(unittest.TestCase):
         before = self.balance()
 
         sent = self.run_.pay()
-        self.assertEqual((sent["http_status"], sent["payments"]), (202, [key]))
+        self.assertEqual([f["http_status"] for f in sent["files"]], [202])
+        self.assertEqual(sent["payments"], [key])
         self.run_.reconcile()
         # The bank accepted it. It has not paid it: the money leaves on the
         # due date, and until a statement shows it the invoice is open to
@@ -173,7 +177,8 @@ class PayingSupplierInvoices(unittest.TestCase):
 
         self.run_.ledger = saved
         second = self.run_.pay()
-        # The same payments make the same MsgId, so the bank knows it.
+        # The same payment makes the same MsgId, so the bank knows it.
+        [first], [second] = first["files"], second["files"]
         self.assertEqual(second["msg_id"], first["msg_id"])
         self.assertEqual((first["http_status"], second["http_status"]), (202, 422))
 
@@ -186,6 +191,89 @@ class PayingSupplierInvoices(unittest.TestCase):
         self.run_.reconcile()
         self.assertEqual(self.statuses()[key], ("paid", ""))
         self.assertEqual(before - self.balance(), 106800)
+
+    def test_a_run_retried_the_next_day_does_not_pay_twice(self):
+        [key] = self.invoiced("PO-7010")["new"]
+        # Overdue, so the day it would be paid is the day of the run.
+        self.run_.ledger[key]["invoice"]["terms_days"] = -60
+        before = self.balance()
+        saved = copy.deepcopy(self.run_.ledger)
+        today = datetime.date.fromisoformat(
+            control(BANK, "GET", "/_mock/state")["clock"]["date"])
+        self.run_.pay(today)
+        self.run_.reconcile()
+
+        self.run_.ledger = saved
+        tomorrow = self.run_.pay(today + datetime.timedelta(days=1))
+        self.assertEqual([f["http_status"] for f in tomorrow["files"]], [422])
+        self.settle()
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("paid", ""))
+        self.assertEqual(before - self.balance(), 106800)
+
+    def test_a_run_retried_with_one_more_invoice_pays_each_once(self):
+        [first] = self.invoiced("PO-7011")["new"]
+        before = self.balance()
+        saved = copy.deepcopy(self.run_.ledger)
+        self.run_.pay()
+        self.run_.reconcile()
+
+        self.run_.ledger = saved
+        [second] = self.invoiced("PO-7012")["new"]
+        self.assertEqual({f["payment"]: f["http_status"] for f in self.run_.pay()["files"]},
+                         {first: 422, second: 202})
+        self.run_.reconcile()
+        self.settle()
+        self.run_.reconcile()
+        self.assertEqual(self.statuses(), {first: ("paid", ""), second: ("paid", "")})
+        self.assertEqual(before - self.balance(), 2 * 106800)
+
+    def test_a_bank_that_is_down_is_sent_the_file_again(self):
+        [key] = self.invoiced("PO-7013")["new"]
+        before = self.balance()
+        self.run_.bank = "http://127.0.0.1:1"
+        self.assertEqual(self.run_.pay()["payments"], [])
+        status, problem = self.statuses()[key]
+        self.assertEqual(status, "unanswered")
+        self.assertIn("the next run sends it again", problem)
+
+        self.run_.bank = BANK
+        self.assertEqual(self.run_.pay()["payments"], [key])
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("scheduled", ""))
+        self.settle()
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("paid", ""))
+        self.assertEqual(before - self.balance(), 106800)
+
+    def test_an_answer_that_was_lost_is_read_from_the_mailbox(self):
+        # The bank took the file and the answer never came back.
+        [key] = self.invoiced("PO-7014")["new"]
+
+        def loses_the_answer(*request):
+            call(*request)
+            return NO_ANSWER, b"timed out"
+
+        with unittest.mock.patch.object(pay_invoices, "call", loses_the_answer):
+            self.run_.pay()
+        self.assertEqual(self.statuses()[key][0], "unanswered")
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("scheduled", ""))
+        self.assertEqual(self.run_.pay()["files"], [])
+
+    def test_a_refused_invoice_can_be_paid_once_it_is_put_right(self):
+        # The same invoice, and a new payment: not a duplicate of the refused one.
+        self.run_.vendors["MOCKEDI"] = dict(CLOSED)
+        [key] = self.invoiced("PO-7015")["new"]
+        self.run_.pay()
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key][0], "open")
+
+        self.run_.vendors["MOCKEDI"] = dict(SUPPLIER)
+        self.run_.ledger[key]["problem"] = ""
+        self.assertEqual([f["http_status"] for f in self.run_.pay()["files"]], [202])
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("scheduled", ""))
 
     def test_insufficient_funds_leaves_invoices_open(self):
         self.bank_behaves(behaviour="insufficient-funds", balance=50000)
