@@ -25,7 +25,8 @@ jobs:
         include:
           # 3.8 is not in the tool cache on ubuntu-latest any more
           - {os: ubuntu-22.04, python: "3.8"}
-          - {os: ubuntu-latest, python: "3.9"}
+          # nor 3.9, since ubuntu-latest became 26.04
+          - {os: ubuntu-24.04, python: "3.9"}
           - {os: ubuntu-latest, python: "3.10"}
           - {os: ubuntu-latest, python: "3.11"}
           - {os: ubuntu-latest, python: "3.12"}
@@ -40,6 +41,24 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Byte-compile every module
         run: python -m compileall -q mockacme tests tools
+      # pip 26.2.2 is the first that does not trust the compromised emSign
+      # certificates, and it needs Python 3.10. 3.10 and later already come with
+      # a later one. On 3.8 and 3.9 pip uses the system's certificates in place
+      # of its own, and Ubuntu's no longer have that root (#62).
+      - name: On 3.8 and 3.9, pip trusts the system's certificates and not its own
+        if: matrix.python == '3.8' || matrix.python == '3.9'
+        run: |
+          python - <<'EOF'
+          import base64, re
+          pem = open("/etc/ssl/certs/ca-certificates.crt").read()
+          roots = [base64.b64decode(body) for body in re.findall(
+              "-----BEGIN CERTIFICATE-----(.*?)-----END", pem, re.S)]
+          withdrawn = b"emSign ECC Root CA - G3"
+          assert roots, "the system has no certificates"
+          assert not any(withdrawn in root for root in roots), "the system still trusts it"
+          print(len(roots), "roots, and not", withdrawn.decode())
+          EOF
+          echo "PIP_CERT=/etc/ssl/certs/ca-certificates.crt" >> "$GITHUB_ENV"
       # The released mocks, from PyPI: what a reader who follows the README
       # gets. `tests/__init__.py` starts them.
       - name: Install the mocks
