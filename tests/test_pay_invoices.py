@@ -317,6 +317,32 @@ class PayingSupplierInvoices(unittest.TestCase):
         # Held, not paid again into the account that just sent it back.
         self.assertEqual(self.run_.pay()["payments"], [])
 
+    def test_a_return_read_twice_is_one_return(self):
+        # A bank, or a folder of its files, can hand over a statement again.
+        self.bank_behaves(behaviour="return-later",
+                          parameters={"days": 3, "reason": "AC04"})
+        [key] = self.invoiced("PO-7016")["new"]
+        self.run_.pay()
+        delivered = []
+
+        def keeps_everything(base, method, path, *rest):
+            status, raw = call(base, method, path, *rest)
+            if path.startswith("/_mock/mailbox"):
+                delivered.append(raw)
+                return status, b"".join(delivered)
+            return status, raw
+
+        with unittest.mock.patch.object(pay_invoices, "call", keeps_everything):
+            self.run_.reconcile()
+            self.settle()
+            control(BANK, "POST", "/_mock/advance?days=7")
+            self.run_.reconcile()
+            first = copy.deepcopy(self.run_.ledger[key])
+            self.assertTrue(first["problem"].startswith("returned on "), first)
+            self.run_.reconcile()
+        self.assertEqual(self.run_.ledger[key], first)
+        self.assertEqual(first["refusals"], 1)
+
     def test_a_payment_missing_from_the_statement_is_not_paid(self):
         self.bank_behaves(behaviour="statement-gap")
         [key] = self.invoiced("PO-7007")["new"]
