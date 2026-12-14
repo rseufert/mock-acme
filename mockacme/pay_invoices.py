@@ -42,7 +42,7 @@ import hashlib
 import json
 from dataclasses import asdict, dataclass
 from decimal import Decimal
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 from xml.etree import ElementTree as ET
 
 from .bank_messages import (  # noqa: F401 - call is used by the tests
@@ -165,11 +165,15 @@ class PayInvoices:
 
     `company` is the paying account: `{"id", "name", "iban", "bic"}`, where
     `id` is our identity on the EDI side. `vendors` maps a supplier's EDI id
-    to the bank details on file for it: `{"name", "iban", "bic"}`.
+    to the bank details on file for it: `{"name", "iban", "bic"}`. `now` is
+    the clock a payment file is dated by, and what `pay` calls today when it is
+    not told: the computer's own, in UTC, unless one is given.
     """
 
     def __init__(self, edi: str, bank: str, company: Dict[str, str],
-                 vendors: Dict[str, Dict[str, str]]):
+                 vendors: Dict[str, Dict[str, str]],
+                 now: Optional[Callable[[], datetime.datetime]] = None):
+        self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         self.edi = edi
         self.bank = bank
         self.company = company
@@ -210,7 +214,7 @@ class PayInvoices:
 
     def pay(self, today: Optional[datetime.date] = None) -> Dict:
         """Send one pain.001 for every payable invoice, each on its due date."""
-        today = today or datetime.datetime.now(datetime.timezone.utc).date()
+        today = today or self.now().date()
         payments = []
         for key in self.payable():
             record = self.ledger[key]
@@ -259,8 +263,7 @@ class PayInvoices:
         initiation = add(document, "CstmrCdtTrfInitn")
         header = add(initiation, "GrpHdr")
         add(header, "MsgId", msg_id)
-        add(header, "CreDtTm", datetime.datetime.now(datetime.timezone.utc)
-            .replace(microsecond=0).isoformat())
+        add(header, "CreDtTm", self.now().replace(microsecond=0).isoformat())
         add(header, "NbOfTxs", str(len(payments)))
         add(header, "CtrlSum", total(payments))
         add(add(header, "InitgPty"), "Nm", self.company["name"])

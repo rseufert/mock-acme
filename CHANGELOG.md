@@ -8,7 +8,15 @@ says so where it does.
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **A clock for what mock-acme writes** ([#72]). `ProcureToPay`, `PaymentRun`,
+  `PayInvoices` and `Bridge` take a `now`, as `EInvoices` does, and the 850, the
+  820 and a `pain.001`'s creation time are dated by it. `send_order`,
+  `advice_820` and `tell_the_supplier` take one as a date and time. They were
+  dated by the computer's clock, with no way to say otherwise, so the same run
+  against mocks on a pinned clock wrote other dates on another day. With no
+  `now` given, nothing changes.
 
 ## [0.8.0] - 2026-12-14
 
@@ -551,3 +559,4 @@ These differ from the last copies the mocks carried.
 [#53]: https://github.com/rseufert/mock-acme/issues/53
 [#56]: https://github.com/rseufert/mock-acme/issues/56
 [#63]: https://github.com/rseufert/mock-acme/issues/63
+[#72]: https://github.com/rseufert/mock-acme/issues/72
