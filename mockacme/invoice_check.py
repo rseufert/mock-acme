@@ -289,8 +289,10 @@ def invoic_idoc(invoice, po):
       - ``E1EDS01`` with ``SUMID`` ``011``, what is owed, tax included.
       - ``E1EDK04`` with ``MWSBT``, the tax, when the invoice carries any, so
         that SAP books the expense and the input tax apart instead of expensing
-        the tax. SAP reads the tax code there too (``MWSKZ``). The 810 names a
-        kind of tax and not SAP's code for it, so none is sent.
+        the tax. All the invoice's taxes go as one amount. SAP also reads the
+        sender's tax key and rate there (``MWSKZ``, ``MSATZ``), and converts them
+        to its own tax code by its table T076M. Neither is sent, because mock-sap
+        does not read them. A real system would need them.
 
     Those codes are the ones SAP documents in "Inbound Processing of IDocs
     Received", for invoice verification. This used to send the total in ``010``,
