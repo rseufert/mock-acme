@@ -603,6 +603,7 @@ These differ from the last copies the mocks carried.
 [#56]: https://github.com/rseufert/mock-acme/issues/56
 [#63]: https://github.com/rseufert/mock-acme/issues/63
 [#72]: https://github.com/rseufert/mock-acme/issues/72
+[#74]: https://github.com/rseufert/mock-acme/issues/74
 [#75]: https://github.com/rseufert/mock-acme/issues/75
 [#76]: https://github.com/rseufert/mock-acme/issues/76
 [#84]: https://github.com/rseufert/mock-acme/issues/84
