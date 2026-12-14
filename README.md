@@ -108,7 +108,9 @@ mock-bank's own reader. The samples and their licence are in
 PAYMENT_RUN_FORMAT=nacha python3 -m unittest -v tests.test_payment_run
 ```
 
-The released mocks are what a pull request is tested against. A second
+The released mocks are what a pull request is tested against, on Linux and
+Windows. The tests run on macOS every night, in
+[`macos.yml`](.github/workflows/macos.yml), and by hand before a release. A third
 workflow, [`mocks-main.yml`](.github/workflows/mocks-main.yml), runs the same
 tests every night against each mock's `main`, so that a change merged there
 which breaks this code is seen before it is released. It is not a required
