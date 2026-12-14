@@ -42,9 +42,10 @@ python3 -m pip install mock-acme
 That installs the package and nothing else. The mocks it talks to are separate:
 `pip install mock-sap mock-edi mock-bank mock-einvoice`.
 
-`invoice_check`, and `procure_to_pay` which runs it, need **mock-sap 0.23.0 or
-later**. They send an invoice with the codes SAP documents, and an older mock-sap
-read others: it answers status `51` and posts nothing.
+`invoice_check` needs **mock-sap 0.23.0 or later**, and so do `procure_to_pay`
+and `e_invoice`, which post through it. The totals, tax, date and line amounts of
+an invoice go in the codes SAP documents, and an older mock-sap read others: it
+answers status `51` and posts nothing.
 
 `payment_run` needs **mock-sap 0.19.0 or later**. It writes which payment run
 has an invoice on the invoice itself, which an older mock-sap refuses, so

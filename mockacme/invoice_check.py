@@ -295,7 +295,12 @@ def invoic_idoc(invoice, po):
         does not read them. A real system would need them.
 
     Those codes are the ones SAP documents in "Inbound Processing of IDocs
-    Received", for invoice verification. This used to send the total in ``010``,
+    Received", for invoice verification. Two things here fall short of that
+    page. The payment terms go in ``E1EDK01``/``ZTERM``, which is where
+    mock-sap reads them and is not on the page: SAP takes them from
+    ``E1EDK18``, the net days from ``TAGE`` with ``QUALF`` ``003``. And the page
+    lists the company code (``E1EDKA1`` with ``PARVW`` ``RE``) and the tax code as
+    mandatory, and neither is sent. This used to send the total in ``010``,
     the net in ``011``, the tax in ``205`` and the date in ``026``, which is what
     mock-sap read up to 0.22.0 and not what SAP reads (mock-sap#210).
 
