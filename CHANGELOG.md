@@ -48,6 +48,18 @@ says so where it does.
   mailboxes, and one that is read again changes nothing. **A mailbox is not
   emptied by this any more.** If you empty one yourself, save the ledger first,
   and know that a message that came in since the last read goes with the rest.
+- **An SAP error about one invoice no longer undoes the ones before it**
+  ([#75]). It stopped `InvoiceCheck.run`, and the next run checked the invoices
+  already posted again, found them in SAP and called them `blocked`; over
+  e-invoicing the supplier was told `RE`, rejected, for an invoice that was to
+  be paid. The invoice asked about is now `waiting`, and each is taken off the
+  list as soon as it is decided.
+- **An e-invoice SAP took without answering is not rejected** ([#75]). The next
+  run found it in SAP and told the supplier `RE`. It is still `blocked`, for a
+  person to look at, and the supplier is told nothing.
+- **A response the supplier's side did not take is said by the next run**
+  ([#75]). After no answer, or a 5xx, it was never said, and neither were the
+  ones for the invoices after it.
 
 ## [0.8.0] - 2026-12-14
 
@@ -591,5 +603,7 @@ These differ from the last copies the mocks carried.
 [#56]: https://github.com/rseufert/mock-acme/issues/56
 [#63]: https://github.com/rseufert/mock-acme/issues/63
 [#72]: https://github.com/rseufert/mock-acme/issues/72
+[#74]: https://github.com/rseufert/mock-acme/issues/74
+[#75]: https://github.com/rseufert/mock-acme/issues/75
 [#76]: https://github.com/rseufert/mock-acme/issues/76
 [#84]: https://github.com/rseufert/mock-acme/issues/84

@@ -15,6 +15,7 @@ has had both documents read by something this package did not write.
 import datetime
 import json
 import os
+import unittest.mock
 import urllib.error
 import urllib.request
 from decimal import Decimal
@@ -502,6 +503,95 @@ class TestStartedAgain(EInvoiceCase):
                                               "in SAP" % GLOBEX]))
             self.assertEqual(again.run(), [])
         self.assertEqual((self.at_the_supplier(), len(self.open_items())), (("", []), 1))
+
+
+class WhenSomethingFailsHalfWay(EInvoiceCase):
+    """#75: what was decided before an error stays decided, and is told."""
+
+    def two_invoices(self):
+        for number in ("GLX-9001", "GLX-9002"):
+            self.supplier_invoices(number, self.purchase())
+
+    def statuses(self, results):
+        return {r["invoice"]: r["status"] for r in results}
+
+    def test_an_sap_error_about_the_second_does_not_reject_the_first(self):
+        self.two_invoices()
+        real, asked = self.p2p.check.already_posted, []
+
+        def already_posted(reference, supplier):
+            asked.append(reference)
+            if len(asked) == 2:
+                control(SAP, "POST", "/_mock/faults", {
+                    "match": "A_SupplierInvoice", "method": "GET", "status": 503, "count": 1})
+            return real(reference, supplier)
+
+        with unittest.mock.patch.object(self.p2p.check, "already_posted", already_posted):
+            first = self.invoices.run()
+        self.assertEqual(self.statuses(first), {"GLX-9001": "posted", "GLX-9002": "waiting"})
+        self.assertEqual(self.at_the_supplier("1"), ("AP", [("AB", ""), ("AP", "")]))
+        self.assertEqual(self.at_the_supplier("2"), ("AB", [("AB", "")]))
+
+        self.assertEqual(self.statuses(self.invoices.run()), {"GLX-9002": "posted"})
+        self.assertEqual(self.at_the_supplier("1"), ("AP", [("AB", ""), ("AP", "")]))
+        self.assertEqual(self.at_the_supplier("2")[0], "AP")
+        self.assertEqual(len(self.open_items()), 2)
+
+    def test_an_error_that_stops_the_check_leaves_the_first_accepted(self):
+        self.two_invoices()
+        real, asked = self.p2p.check.check_one, []
+
+        def check_one(invoice, unanswered):
+            asked.append(invoice["number"])
+            if len(asked) == 2:
+                raise RuntimeError("stopped")
+            return real(invoice, unanswered)
+
+        with unittest.mock.patch.object(self.p2p.check, "check_one", check_one):
+            with self.assertRaises(RuntimeError):
+                self.invoices.run()
+        self.assertEqual(self.statuses(self.invoices.run()), {"GLX-9002": "posted"})
+        self.assertEqual((self.at_the_supplier("1")[0], self.at_the_supplier("2")[0]),
+                         ("AP", "AP"))
+
+    def test_a_response_the_supplier_did_not_take_is_said_by_the_next_run(self):
+        self.two_invoices()
+        self.invoices.collect()
+        real, failed = self.invoices.ask, []
+
+        def ask(method, path, body=None):
+            if method == "POST" and not failed:
+                failed.append(path)
+                raise urllib.error.URLError("timed out")
+            return real(method, path, body)
+
+        with unittest.mock.patch.object(self.invoices, "ask", ask):
+            with self.assertRaises(urllib.error.URLError):
+                self.invoices.run()
+        self.assertEqual((self.at_the_supplier("1")[0], self.at_the_supplier("2")[0]),
+                         ("AB", "AP"))
+        self.assertEqual(self.invoices.run(), [])
+        self.assertEqual(self.at_the_supplier("1"), ("AP", [("AB", ""), ("AP", "")]))
+        self.assertEqual(len(self.open_items()), 2)
+
+    def test_an_invoice_sap_took_without_answering_is_not_rejected(self):
+        self.supplier_invoices("GLX-9001", self.purchase())
+        real, lost = self.p2p.check.sap.request, []
+
+        def request(verb, path, body=None, content_type="application/json"):
+            answer = real(verb, path, body, content_type)
+            if verb == "POST" and path == "/sap/bc/idoc" and not lost:
+                lost.append(path)
+                raise urllib.error.URLError("timed out")
+            return answer
+
+        with unittest.mock.patch.object(self.p2p.check.sap, "request", request):
+            self.assertEqual(self.statuses(self.invoices.run()), {"GLX-9001": "waiting"})
+        [result] = self.invoices.run()
+        self.assertEqual((result["status"], result["said"]), ("blocked", ["AB"]))
+        self.assertIn("SAP did not answer when invoice GLX-9001 was sent", result["problems"][1])
+        self.assertEqual(self.at_the_supplier(), ("AB", [("AB", "")]))
+        self.assertEqual(len(self.open_items()), 1)
 
 
 class TestWhatIsNotTheSuppliersToHear(EInvoiceCase):

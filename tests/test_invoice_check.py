@@ -863,6 +863,63 @@ class WhenSapCannotBeAsked(unittest.TestCase):
         self.assertTrue(self.check.receipts[-1]["material_document"])
         self.assertEqual(len(self.posted_ones()), 1)
 
+    def test_an_error_about_one_invoice_leaves_the_others_decided(self):
+        """#75: it escaped `run`, and the invoice posted before it was checked
+        again on the next run, found in SAP, and blocked."""
+        from mockacme.procure_to_pay import DurableInvoiceCheck
+        for durable, lookup in ((False, "A_MaterialDocumentHeader"),
+                                (True, "A_SupplierInvoice")):
+            for answered in (True, False):
+                with self.subTest(durable=durable, answered=answered):
+                    self.setUp()
+                    if durable:
+                        self.check = DurableInvoiceCheck(self.sap, EDI, our_id="ACME")
+                    other = one_line_order(self.sap, "100")
+                    self.assertTrue(send_order(self.sap, EDI, other, sender="ACME",
+                                               control=2)["accepted"])
+                    real, asked = self.check.problems, []
+
+                    def problems(invoice, po):
+                        asked.append(invoice["number"])
+                        if len(asked) == 2:         # SAP is asked about the second
+                            if answered:
+                                self.sap_fails_once("GET", lookup)
+                                self.sap.request("GET", "/sap/opu/odata/sap/%s" % lookup)
+                            raise urllib.error.URLError("timed out")
+                        return real(invoice, po)
+
+                    with unittest.mock.patch.object(self.check, "problems", problems):
+                        first, second = self.check.run()
+                    self.assertEqual((first["status"], second["status"]),
+                                     ("posted", "waiting"))
+                    self.assertIn("answered 503" if answered else "did not answer",
+                                  second["problems"][0])
+                    self.assertEqual([i["number"] for i, _ in self.check.pending],
+                                     [second["invoice"]])
+                    [again] = self.check.run()
+                    self.assertEqual((again["invoice"], again["status"]),
+                                     (second["invoice"], "posted"))
+                    self.assertEqual(len(self.posted_ones()), 2)
+
+    def test_whatever_stops_a_run_leaves_the_decided_ones_off_the_list(self):
+        other = one_line_order(self.sap, "100")
+        self.assertTrue(send_order(self.sap, EDI, other, sender="ACME",
+                                   control=2)["accepted"])
+        real, seen = self.check.check_one, []
+
+        def check_one(invoice, unanswered):
+            seen.append(invoice["number"])
+            if len(seen) == 2:
+                raise RuntimeError("stopped")
+            return real(invoice, unanswered)
+
+        with unittest.mock.patch.object(self.check, "check_one", check_one):
+            with self.assertRaises(RuntimeError):
+                self.check.run()
+        self.assertEqual([i["number"] for i, _ in self.check.pending], [seen[1]])
+        self.assertEqual([r["status"] for _, r in self.check.decided], ["posted"])
+        self.assertEqual([r["status"] for r in self.check.run()], ["posted"])
+
     def test_an_idoc_sap_would_not_take_is_sent_again(self):
         self.sap_fails_once("POST", "/sap/bc/idoc")
         [waiting] = self.check.run()

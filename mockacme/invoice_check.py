@@ -359,6 +359,9 @@ class InvoiceCheck:
         # 810s collected and not yet dealt with: (invoice, whether an earlier
         # run posted its IDoc and SAP never answered).
         self.pending = []
+        # What the last run made of each invoice, as far as it got:
+        # (invoice, its result).
+        self.decided = []
 
     def already_billed(self, po_number, item):
         """What earlier invoices have billed for this order item.
@@ -601,13 +604,21 @@ class InvoiceCheck:
         # Kept before anything is asked of SAP, so that an invoice SAP cannot
         # be asked about is still here next time (#13).
         self.pending += [(read_810(doc["payload"]), False) for doc in invoices or []]
-        results, still_pending = [], []
-        for invoice, unanswered in self.pending:
+        # Each is taken off as soon as it is decided, and what became of it is
+        # written down with it, so that whatever stops this loop leaves nothing
+        # SAP already holds to be checked again and called a duplicate (#75).
+        self.decided = []
+        results, at = [], 0
+        while at < len(self.pending):
+            invoice, unanswered = self.pending[at]
             result, keep = self.check_one(invoice, unanswered)
             results.append(result)
-            if keep is not None:
-                still_pending.append((invoice, keep))
-        self.pending = still_pending
+            self.decided.append((invoice, result))
+            if keep is None:
+                del self.pending[at]
+            else:
+                self.pending[at] = (invoice, keep)
+                at += 1
         return results
 
     def check_one(self, invoice, unanswered):
@@ -645,12 +656,23 @@ class InvoiceCheck:
             return waiting("SAP did not answer about purchase order %s"
                            % invoice["po"], error), unanswered
 
-        result["problems"] = ((self.after_no_answer(invoice, po) if unanswered else [])
-                              or self.problems(invoice, po))
-        if result["problems"]:
+        # The match asks SAP more than the order: what it has received, and in
+        # a check that survives a restart what it has been billed. An answer
+        # that does not come decides nothing about the invoice.
+        try:
+            problems = ((self.after_no_answer(invoice, po) if unanswered else [])
+                        or self.problems(invoice, po))
+            awaited = "" if problems else self.awaited(invoice)
+        except urllib.error.HTTPError as error:
+            return waiting("SAP answered %d to a question about the invoice"
+                           % error.code, error), unanswered
+        except (urllib.error.URLError, OSError) as error:
+            return waiting("SAP did not answer a question about the invoice",
+                           error), unanswered
+        result["problems"] = problems
+        if problems:
             result["status"] = "blocked"
             return result, None
-        awaited = self.awaited(invoice)
         if awaited:
             # Nothing else is wrong with it, and nothing says the goods were
             # sent. Not posted, so nothing can pay it; kept, so that it posts
