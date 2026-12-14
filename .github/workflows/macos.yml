@@ -1,0 +1,47 @@
+name: macOS
+
+# The tests on macOS, against the released mocks: every night, and by hand.
+#
+# They used to run on every pull request, where `CI passed` waited for them.
+# GitHub cancels a job that gets no runner in 15 minutes, and on 14 December
+# 2026 it was short of macOS runners. Pull requests with nothing wrong in them
+# could not be merged (#65).
+#
+# So a fault that only macOS shows is now found the night after it is merged.
+# Run this by hand before a release, or for a change to how the mocks are
+# started: a slow lookup there is why tests/__init__.py waits as long as it does.
+on:
+  schedule:
+    # 05:37 UTC, off the hour: GitHub delays scheduled runs at the top of one
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: tests (py3.12 on macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Byte-compile every module
+        run: python -m compileall -q mockacme tests tools
+      - name: Install the mocks
+        run: python -m pip install -e ".[test]"
+      - name: Say which mocks these are
+        run: python -m pip list
+      - name: Run the tests against the released mocks
+        run: python -X faulthandler -m unittest discover -s tests -t . -v
+      - name: Run the payment run again, paying by ACH
+        env:
+          PAYMENT_RUN_FORMAT: nacha
+        run: python -X faulthandler -m unittest -v tests.test_payment_run
