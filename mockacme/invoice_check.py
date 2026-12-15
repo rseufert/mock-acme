@@ -84,7 +84,7 @@ import json
 import urllib.error
 import urllib.parse
 import urllib.request
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from . import net
 from .po_bridge import x12_quantity
@@ -182,6 +182,13 @@ def send_order(sap, edi_base, po_number, sender, receiver="MOCKEDI", control=1, 
             sender, receiver, now.strftime("%Y%m%d"), now.strftime("%H%M"), control)]
     trailer = ["GE*1*%d" % control, "IEA*1*%09d" % control]
     return edi(edi_base, "POST", "/edi", "~\n".join(envelope + body + trailer) + "~\n")
+
+
+def line_amount(qty, price):
+    """A line's amount, as the supplier bills it: quantity times price,
+    rounded to the cent, a half cent up. Unrounded, 0.125 at 12.50 is
+    1.5625, and an invoice whose total said 1.56 was blocked (#79)."""
+    return (qty * price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def odata_string(value):
@@ -326,7 +333,7 @@ def invoic_idoc(invoice, po):
         "<E1EDP01><POSEX>%s</POSEX><MENGE>%s</MENGE><VPREI>%s</VPREI>"
         "<E1EDP02><QUALF>001</QUALF><BELNR>%s</BELNR><ZEILE>%s</ZEILE></E1EDP02>%s"
         "<E1EDP26><QUALF>003</QUALF><BETRG>%s</BETRG></E1EDP26></E1EDP01>"
-        % (item, qty, price, invoice["po"], item, note, qty * price)
+        % (item, qty, price, invoice["po"], item, note, line_amount(qty, price))
         for item, (qty, price) in sorted(invoice["lines"].items()))
     return ("<INVOIC02><IDOC BEGIN=\"1\"><EDI_DC40 SEGMENT=\"1\">"
             "<IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP><DIRECT>2</DIRECT>"
@@ -532,7 +539,7 @@ class InvoiceCheck:
             found.append("invoice is in %s, purchase order %s is in %s"
                          % (billed, invoice["po"], ordered_in))
         for item, (qty, price) in sorted(invoice["lines"].items()):
-            total += qty * price
+            total += line_amount(qty, price)
             if item not in ordered:
                 found.append("item %s is not on purchase order %s" % (item, invoice["po"]))
                 continue

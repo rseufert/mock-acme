@@ -18,8 +18,8 @@ from decimal import Decimal
 
 import tests
 from mockacme import po_bridge
-from mockacme.invoice_check import (PO_SERVICE, InvoiceCheck, Sap, invoic_idoc, read_810,
-                                    send_order)
+from mockacme.invoice_check import (PO_SERVICE, InvoiceCheck, Sap, invoic_idoc, line_amount,
+                                    read_810, send_order)
 from mockacme.procure_to_pay import DurableInvoiceCheck
 
 SAP = os.environ.get("SAP_URL", "http://127.0.0.1:8000")
@@ -349,6 +349,25 @@ class AFractionalQuantity(unittest.TestCase):
 
         [result] = InvoiceCheck(self.sap, EDI, our_id="ACME").run()
         self.assertEqual((result["status"], result["problems"]), ("posted", []))
+
+    def test_a_line_that_needs_rounding_to_the_cent_is_posted_rounded(self):
+        """#79: 0.125 at 12.50 is 1.5625, which the supplier bills as 1.56. The
+        invoice was blocked, "lines add up to 1.56250, invoice total is 1.56"."""
+        po = one_line_order(self.sap, "0.125")
+        self.assertTrue(send_order(self.sap, EDI, po, sender="ACME")["accepted"])
+        documents = self.what_the_supplier_made_of_it()
+        self.assertEqual(lines_of(documents["810"], "TDS"), ["TDS*156"])
+        [result] = InvoiceCheck(self.sap, EDI, our_id="ACME").run()
+        self.assertEqual((result["status"], result["problems"]), ("posted", []))
+        [idoc] = control(SAP, "GET", "/_mock/idocs?mestyp=INVOIC")["results"]
+        payload = json.dumps(control(SAP, "GET", "/sap/bc/idoc/%s" % idoc["docnum"]))
+        self.assertIn("<BETRG>1.56</BETRG>", payload)
+
+    def test_the_line_amount_is_rounded_half_up(self):
+        for qty, price, amount in (("0.125", "12.50", "1.56"), ("0.5", "0.05", "0.03"),
+                                   ("3", "1.005", "3.02"), ("2.5", "12.50", "31.25")):
+            with self.subTest(qty=qty, price=price):
+                self.assertEqual(str(line_amount(Decimal(qty), Decimal(price))), amount)
 
     def test_the_bridge_sends_the_fraction_as_well(self):
         po = one_line_order(self.sap, "0.125")
