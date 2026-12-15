@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import urllib.error
 import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation
@@ -299,19 +300,35 @@ class EInvoices:
         for sent in json.loads(self.ask("GET", "/_mock/sent")):
             if sent["id"] in self.taken:
                 continue
-            self.taken.add(sent["id"])
             result = {"invoice": sent["number"], "po": ""}
             if sent["kind"] != "Invoice":
+                self.taken.add(sent["id"])
                 left.append(dict(result, status="left", problems=[
                     "%s %s is not an invoice, and only invoices are checked"
                     % (sent["kind"], sent["number"])]))
                 continue
-            invoice = read_ubl(self.ask("GET", "/_mock/sent/%s/document" % sent["id"]))
+            # Taken only once it is read: one that could not be fetched was
+            # marked taken first, and never acknowledged or matched (#78).
+            try:
+                document = self.ask("GET", "/_mock/sent/%s/document" % sent["id"])
+            except (urllib.error.URLError, OSError) as error:
+                left.append(dict(result, status="waiting", problems=[
+                    "invoice %s could not be fetched, and is asked for again next run: %s"
+                    % (sent["number"], getattr(error, "reason", error))]))
+                continue
+            try:
+                invoice = read_ubl(document)
+            except NotAnInvoice as damaged:
+                self.taken.add(sent["id"])
+                left.append(dict(result, status="blocked", problems=[
+                    "invoice %s could not be read: %s" % (sent["number"], damaged)]))
+                continue
             if invoice["number"] in self.known:
                 # The same number again. It is matched like any other, and the
                 # check says it is a duplicate; but the supplier's side finds
                 # an invoice by its number, so what is said goes to the one
                 # that is known, and nothing more is said here.
+                self.taken.add(sent["id"])
                 left.append(dict(result, po=invoice["po"], status="left", problems=[
                     "invoice %s was collected before; this copy was not checked"
                     % invoice["number"]]))
@@ -328,6 +345,7 @@ class EInvoices:
                 # Only an invoice nothing was decided of is matched: one that
                 # was accepted, rejected or queried before stays as it was.
                 "waiting": said in ([], ["AB"])}
+            self.taken.add(sent["id"])
             if not said:
                 self.say(invoice["number"], "AB")
         return left

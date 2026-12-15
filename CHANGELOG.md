@@ -94,6 +94,18 @@ says so where it does.
   Only an acceptance or a refusal is such a word; any other status leaves
   the payment as it was. A whole file rejected after an acceptance is about
   another copy, and changes nothing.
+- **A document that cannot be read no longer loses others or stops every
+  run** ([#78]). `invoice_check` reads each 810 on its own. One with no
+  `TDS` raised `KeyError: 'total'` on every run, and a good invoice beside
+  it was never checked. One with an `IT1` that has no quantity raised once,
+  and then both were gone. Each is now `blocked`, saying what it lacks
+  (`read_810` raises `Unreadable`), and the rest are checked. A number is
+  read only if it is finite and has at most 18 digits before the point:
+  `NaN`, `Infinity` and `1E+999999` are not quantities. A ship notice
+  that cannot be read is said in `unread`. `EInvoices` marks an e-invoice
+  as taken only once it is read: one whose document could not be fetched is
+  `waiting` and fetched next run, where it was never acknowledged or
+  matched. One that is not an invoice is `blocked`.
 - **A line that needs rounding to the cent no longer blocks a correct
   invoice** ([#79]). `invoice_check` added up quantity times price unrounded:
   0.125 at 12.50 is 1.5625, the supplier bills 1.56, and the invoice was
@@ -660,6 +672,7 @@ These differ from the last copies the mocks carried.
 [#75]: https://github.com/rseufert/mock-acme/issues/75
 [#76]: https://github.com/rseufert/mock-acme/issues/76
 [#77]: https://github.com/rseufert/mock-acme/issues/77
+[#78]: https://github.com/rseufert/mock-acme/issues/78
 [#79]: https://github.com/rseufert/mock-acme/issues/79
 [#80]: https://github.com/rseufert/mock-acme/issues/80
 [#81]: https://github.com/rseufert/mock-acme/issues/81

@@ -238,6 +238,45 @@ class TestOneEInvoice(EInvoiceCase):
                          e_invoice.BILLING_WITH_RESPONSE)
 
 
+class TestADocumentNotReadAtFirst(EInvoiceCase):
+    """#78: an e-invoice was marked as taken before it was read."""
+
+    def test_one_that_could_not_be_fetched_is_fetched_next_run(self):
+        po = self.purchase()
+        self.supplier_invoices("GLX-9001", po)
+        real, failed = self.invoices.ask, []
+
+        def ask(method, path, body=None):
+            if path.endswith("/document") and not failed:
+                failed.append(path)
+                raise urllib.error.HTTPError(path, 503, "Service Unavailable", {}, None)
+            return real(method, path, body)
+        with unittest.mock.patch.object(self.invoices, "ask", ask):
+            [waiting] = self.invoices.run()
+        self.assertEqual(waiting["status"], "waiting")
+        self.assertIn("could not be fetched", waiting["problems"][0])
+        [result] = self.invoices.run()
+        self.assertEqual((result["invoice"], result["status"], result["said"]),
+                         ("GLX-9001", "posted", ["AB", "AP"]))
+
+    def test_one_that_is_not_an_invoice_is_blocked_and_the_next_goes_on(self):
+        po, other = self.purchase(), self.purchase()
+        self.supplier_invoices("GLX-9001", po)
+        self.supplier_invoices("GLX-9002", other)
+        real = self.invoices.ask
+
+        def ask(method, path, body=None):
+            if path == "/_mock/sent/1/document":
+                return b"<not-an-invoice/>"
+            return real(method, path, body)
+        with unittest.mock.patch.object(self.invoices, "ask", ask):
+            results = {r["invoice"]: r for r in self.invoices.run()}
+        self.assertEqual(results["GLX-9001"]["status"], "blocked")
+        self.assertIn("could not be read", results["GLX-9001"]["problems"][0])
+        self.assertEqual(results["GLX-9002"]["status"], "posted")
+        self.assertEqual(self.invoices.run(), [], "and it is not read again")
+
+
 class TestWhatIsNotAccepted(EInvoiceCase):
     def refused(self, number="GLX-9001"):
         """Run, and the one result with what the supplier was told second."""

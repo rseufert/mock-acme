@@ -210,13 +210,19 @@ def segments(payload):
 
 
 def read_856(payload):
-    """The ship notice as (po_number, {sap_item: quantity shipped})."""
+    """The ship notice as (po_number, {sap_item: quantity shipped}), or
+    `Unreadable` (#78)."""
     po_number, shipped = "", {}
-    for fields in segments(payload):
-        if fields[0] == "PRF":
-            po_number = fields[1]
-        elif fields[0] == "SN1":
-            shipped[fields[1]] = Decimal(fields[2])
+    try:
+        for fields in segments(payload):
+            if fields[0] == "PRF":
+                po_number = fields[1]
+            elif fields[0] == "SN1":
+                shipped[fields[1]] = edi_number(fields[2])
+    except (IndexError, ArithmeticError) as unread:
+        raise Unreadable(_damage(unread))
+    if not po_number:
+        raise Unreadable("it has no PRF, the order it ships")
     return po_number, shipped
 
 
@@ -226,6 +232,10 @@ def shipment_number(payload):
         if fields[0] == "BSN" and len(fields) > 2:
             return fields[2]
     return ""
+
+
+class Unreadable(ValueError):
+    """A document whose numbers or parts this cannot read."""
 
 
 def read_810(payload):
@@ -243,7 +253,45 @@ def read_810(payload):
     ``tax`` is every ``TXI02`` added up: the tax amounts, whichever tax each is
     and whether it stands in the summary or under a line. ``TDS01`` includes
     them, so a reader that skips ``TXI`` sees a total its lines do not reach.
+
+    One without its number, its order or its total, or with a quantity, price
+    or amount that is not a number, is `Unreadable` (#78).
     """
+    try:
+        invoice = _read_810(payload)
+    except (IndexError, ArithmeticError, ValueError) as unread:
+        raise Unreadable(_damage(unread))
+    missing = [what for what, key in (("BIG, its number and order", "number"),
+                                      ("TDS, its total", "total")) if key not in invoice]
+    if missing:
+        raise Unreadable("it has no %s" % " and no ".join(missing))
+    return invoice
+
+
+# The most digits before the point a number in an EDI document may have. X12's
+# numeric elements are at most 18 digits long, quantities and amounts fewer.
+MOST_DIGITS = 18
+
+
+def edi_number(text):
+    """A quantity, price or amount as X12 writes it: digits, perhaps a sign
+    and a point. `Decimal` also reads `NaN`, `Infinity` and `1E+999999`, which
+    passed the reader and then raised in the check on every run (#78)."""
+    value = Decimal(text)
+    if not value.is_finite() or value.adjusted() >= MOST_DIGITS:
+        raise Unreadable("%r is not a quantity, price or amount" % text[:40])
+    return value
+
+
+def _damage(error):
+    if isinstance(error, IndexError):
+        return "a segment is missing an element"
+    if isinstance(error, ArithmeticError):
+        return "a quantity, price or amount is not a number"
+    return str(error)
+
+
+def _read_810(payload):
     invoice = {"lines": {}, "date": "", "currency": "", "net_days": None,
                "tax": Decimal("0.00"), "shipment": ""}
     for fields in segments(payload):
@@ -260,12 +308,12 @@ def read_810(payload):
             net = fields[7] if len(fields) > 7 else ""
             invoice["net_days"] = int(net) if net.strip().isdigit() else None
         elif fields[0] == "IT1":
-            invoice["lines"][fields[1]] = (Decimal(fields[2]), Decimal(fields[4]))
+            invoice["lines"][fields[1]] = (edi_number(fields[2]), edi_number(fields[4]))
         elif fields[0] == "TXI":
             if len(fields) > 2 and fields[2].strip():
-                invoice["tax"] += Decimal(fields[2])
+                invoice["tax"] += edi_number(fields[2])
         elif fields[0] == "TDS":
-            invoice["total"] = Decimal(fields[1]) / 100     # two implied decimals
+            invoice["total"] = edi_number(fields[1]) / 100  # two implied decimals
     return invoice
 
 
@@ -607,7 +655,14 @@ class InvoiceCheck:
         """
         notices = self.collect("despatch", "856")
         for doc in notices or []:              # ship notices first: invoices need them
-            po_number, lines = read_856(doc["payload"])
+            try:
+                po_number, lines = read_856(doc["payload"])
+            except Unreadable as damaged:
+                # Taken out of the mailbox, and said: it is not tried again.
+                self.unread.append("ship notice %s could not be read, and nothing was "
+                                   "received for it: %s"
+                                   % (doc.get("reference") or "?", damaged))
+                continue
             self.shipped.setdefault(po_number, {}).update(lines)
             number = shipment_number(doc["payload"])
             if number:
@@ -617,14 +672,27 @@ class InvoiceCheck:
         # Before the invoices, which wait for their shipment's receipt.
         self.receive_waiting()
         invoices = self.collect("invoice", "810") if notices is not None else None
+        # Each read on its own: one that cannot be read is blocked, and the
+        # rest go on. A damaged one raised, and every invoice collected with
+        # it was lost, or stayed and raised on every run (#78).
+        self.decided = []
+        results, readable = [], []
+        for doc in invoices or []:
+            try:
+                readable.append(read_810(doc["payload"]))
+            except Unreadable as damaged:
+                result = {"invoice": doc.get("reference") or "?", "po": "",
+                          "status": "blocked",
+                          "problems": ["the invoice could not be read: %s" % damaged]}
+                results.append(result)
+                self.decided.append((None, result))
         # Kept before anything is asked of SAP, so that an invoice SAP cannot
         # be asked about is still here next time (#13).
-        self.pending += [(read_810(doc["payload"]), False) for doc in invoices or []]
+        self.pending += [(invoice, False) for invoice in readable]
         # Each is taken off as soon as it is decided, and what became of it is
         # written down with it, so that whatever stops this loop leaves nothing
         # SAP already holds to be checked again and called a duplicate (#75).
-        self.decided = []
-        results, at = [], 0
+        at = 0
         while at < len(self.pending):
             invoice, unanswered = self.pending[at]
             result, keep = self.check_one(invoice, unanswered)
