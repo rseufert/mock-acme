@@ -823,6 +823,54 @@ def x12(quantity):
     return po_bridge.x12_quantity(quantity)
 
 
+class ADocumentThatCannotBeRead(unittest.TestCase):
+    """#78: a damaged 810 beside a good one. The supplier sends none, so the
+    mailbox is given a damaged copy of the good one, first."""
+
+    def setUp(self):
+        control(SAP, "POST", "/_mock/reset")
+        control(EDI, "POST", "/_mock/reset")
+        self.sap = Sap(SAP)
+        self.check = InvoiceCheck(self.sap, EDI, our_id="ACME")
+        self.po = one_line_order(self.sap, "100")
+        self.assertTrue(send_order(self.sap, EDI, self.po, sender="ACME")["accepted"])
+
+    def with_a_damaged_copy(self, damage, code="810"):
+        real = self.check.collect
+
+        def collect(kind, wanted):
+            found = real(kind, wanted)
+            if wanted == code and found:
+                copy = dict(found[0], reference="DAMAGED",
+                            payload=damage(found[0]["payload"]))
+                found = [copy] + found
+            return found
+        return unittest.mock.patch.object(self.check, "collect", collect)
+
+    def test_one_with_no_total_is_blocked_and_the_good_one_posted(self):
+        """It raised KeyError: 'total' on every run, and the good one was never checked."""
+        with self.with_a_damaged_copy(lambda p: re.sub(r"TDS\*[^~]*~\n?", "", p)):
+            results = self.check.run()
+        self.assertEqual([(r["invoice"], r["status"]) for r in results],
+                         [("DAMAGED", "blocked"), (results[1]["invoice"], "posted")])
+        self.assertIn("no TDS", results[0]["problems"][0])
+        self.assertEqual(self.check.run(), [])
+
+    def test_one_with_a_line_that_has_no_quantity_is_blocked_and_the_good_one_posted(self):
+        """One run raised, and then both invoices were gone."""
+        with self.with_a_damaged_copy(lambda p: re.sub(r"(IT1\*[^*~]*)\*[^*~]*", r"\1*", p)):
+            results = self.check.run()
+        self.assertEqual([r["status"] for r in results], ["blocked", "posted"])
+        self.assertIn("not a number", results[0]["problems"][0])
+
+    def test_a_ship_notice_that_cannot_be_read_is_said_and_the_rest_go_on(self):
+        with self.with_a_damaged_copy(lambda p: re.sub(r"(SN1\*[^*~]*)\*[^*~]*", r"\1*x", p),
+                                      code="856"):
+            results = self.check.run()
+        self.assertEqual([r["status"] for r in results], ["posted"])
+        self.assertIn("ship notice DAMAGED could not be read", self.check.unread[0])
+
+
 class WhenSapCannotBeAsked(unittest.TestCase):
     """#13: an invoice taken out of the mailbox is kept until SAP has dealt with it."""
 
