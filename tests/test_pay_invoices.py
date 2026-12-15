@@ -13,6 +13,7 @@ import unittest
 import unittest.mock
 import urllib.request
 
+import tests
 from mockacme import pay_invoices
 from mockacme.bank_messages import NO_ANSWER
 from mockacme.pay_invoices import PayInvoices, call
@@ -62,7 +63,8 @@ def orders(po_number, quantity=12):
     ])
 
 
-class PayingSupplierInvoices(unittest.TestCase):
+class Paying:
+    """Everything reset, ACME trading EDIFACT, and the helpers the tests use."""
 
     def setUp(self):
         control(EDI, "POST", "/_mock/reset")
@@ -106,7 +108,10 @@ class PayingSupplierInvoices(unittest.TestCase):
     def statuses(self):
         return {key: (r["status"], r["problem"]) for key, r in self.run_.ledger.items()}
 
-    # -- the tests ----------------------------------------------------------
+
+
+class PayingSupplierInvoices(Paying, unittest.TestCase):
+
 
     def test_accepted_is_scheduled_and_the_statement_makes_it_paid(self):
         collected = self.invoiced("PO-7001")
@@ -438,6 +443,63 @@ class PayingSupplierInvoices(unittest.TestCase):
         status, problem = self.statuses()[key]
         self.assertEqual(status, "notified")
         self.assertIn("not on the statement", problem)
+
+
+
+class ABankThatForgetsWhatItRefused(Paying, unittest.TestCase):
+    """#88: mock-bank started with `--allow-duplicates` takes a file sent
+    again under the MsgId of one it refused. Its refusal and its acceptance
+    are both in the mailbox, and the later is the one that counts."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.forgetful = tests.another("mockbank", ["--clock", tests.BANK_CLOCK,
+                                                   "--allow-duplicates"])
+
+    def setUp(self):
+        here = unittest.mock.patch(__name__ + ".BANK", self.forgetful)
+        here.start()
+        self.addCleanup(here.stop)
+        super().setUp()
+
+    def test_a_run_restarted_after_a_refusal_does_not_pay_twice(self):
+        [key] = self.invoiced("PO-7088")["new"]
+        before = self.balance()
+        saved = copy.deepcopy(self.run_.ledger)
+        self.run_.vendors["MOCKEDI"] = dict(CLOSED)
+        self.run_.pay()
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key][0], "open")
+
+        # The account put right, and the ledger from before the refusal put
+        # back, as after a crash: the same payment, so the same MsgId.
+        self.run_.vendors["MOCKEDI"] = dict(SUPPLIER)
+        self.run_.ledger = saved
+        self.assertEqual([f["http_status"] for f in self.run_.pay()["files"]], [202])
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("scheduled", ""))
+
+        self.run_.ledger[key]["problem"] = ""
+        self.assertEqual(self.run_.pay()["files"], [])
+        self.settle()
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("paid", ""))
+        self.assertEqual(before - self.balance(), 106800)
+
+    def test_the_later_word_on_a_payment_counts_in_either_order(self):
+        """A refusal after an acceptance of the same payment is the refusal
+        on the day it was to settle, and reopens it."""
+        [key] = self.invoiced("PO-7089")["new"]
+        self.run_.pay()
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("scheduled", ""))
+        record = self.run_.ledger[key]
+        said = {(record["msg_id"], record["invoice"]["number"]): ("ACCP", "", False)}
+        report_refusal = ("RJCT", "AC04: closed", True)
+        said[(record["msg_id"], record["invoice"]["number"])] = report_refusal
+        self.run_.apply_statuses(said)
+        self.assertEqual(self.statuses()[key][0], "open")
+        self.assertIn("after the bank had accepted it", self.statuses()[key][1])
 
 
 if __name__ == "__main__":

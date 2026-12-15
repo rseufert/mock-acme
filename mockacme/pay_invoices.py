@@ -176,6 +176,8 @@ READ_BY_THE_BANK = (202, 422)
 
 # Sent, and the bank's `pain.002` not read yet.
 AWAITING_STATUS = ("submitted", "unanswered")
+# A status report's word on a payment whose whole file was rejected.
+FILE_REJECTED = "RJCT-FILE"
 
 class PayInvoices:
     """Collect invoices, pay them, and reconcile what the bank says.
@@ -363,8 +365,12 @@ class PayInvoices:
         """
         status, raw = call(self.bank, "GET", "/_mock/mailbox?raw&leave")
         documents = list(bank_documents(raw.decode("utf-8"))) if status == 200 else []
+        # What each status report says of each payment, the later word
+        # replacing the earlier, and only then applied (#88).
+        said: Dict = {}
         for root in (d for d in documents if tag(d[0]) == "CstmrPmtStsRpt"):
-            self.read_status_report(root[0])
+            self.read_status_report(root[0], said)
+        self.apply_statuses(said)
         for root in (d for d in documents if tag(d[0]) == "BkToCstmrDbtCdtNtfctn"):
             for notification in (c for c in root[0] if tag(c) == "Ntfctn"):
                 if child_text(notification, "Acct", "Id", "IBAN") == self.company["iban"]:
@@ -375,7 +381,60 @@ class PayInvoices:
         for statement in sorted(statements, key=lambda s: child_text(s, "FrToDt", "FrDtTm")):
             self.read_statement(statement)
 
-    def read_status_report(self, report) -> None:
+    def read_status_report(self, report, said: Optional[Dict] = None) -> None:
+        """What a status report says of each payment, into `said`, by the
+        file's MsgId and the payment's EndToEndId: a later report about the
+        same payment replaces an earlier one. A bank that forgets the files it
+        refused takes a file sent again under the same MsgId, and its refusal
+        and its acceptance are both in the mailbox. Read in order and each
+        applied as it came, the refusal reopened the invoice, the acceptance
+        then found it open and was passed over, and the invoice was paid a
+        second time (#88).
+
+        Called with no `said`, the report is applied at once, alone."""
+        alone = said is None
+        if alone:
+            said = {}
+        self._read_status_report(report, said)
+        if alone:
+            self.apply_statuses(said)
+
+    def apply_statuses(self, said: Dict) -> None:
+        """Apply the last word the bank said of each payment."""
+        for (msg_id, end_to_end_id), (tx_status, why, accepted_before) in said.items():
+            record = self.record_for(msg_id, end_to_end_id)
+            if record is None:
+                continue
+            if tx_status == FILE_REJECTED:
+                # Rejected at file level (FF01, say): no payment was looked at.
+                if record["status"] in AWAITING_STATUS:
+                    self.reopen(record, why)
+                continue
+            if tx_status == "RJCT" and (record["status"] in ("scheduled", "notified")
+                                        or accepted_before
+                                        and record["status"] in AWAITING_STATUS):
+                # Accepted, and then refused on the day it was to settle: the
+                # bank's second word on it. Nothing was debited and no
+                # statement will show it, so it is owed, and held as a
+                # refusal on acceptance is.
+                self.reopen(record, "%s (refused when it was to settle, after "
+                            "the bank had accepted it)" % why)
+                continue
+            if record["status"] not in AWAITING_STATUS:
+                continue
+            if tx_status in ACCEPTED:
+                record.update(status="scheduled", problem="")
+            elif tx_status == "RJCT":
+                # Back to open, and held: paying it again would be rejected
+                # again. Someone has to fix the vendor's bank details first.
+                self.reopen(record, why)
+
+    def _read_status_report(self, report, said: Dict) -> None:
+        def tell(msg_id, end_to_end_id, tx_status, why):
+            earlier = said.pop((msg_id, end_to_end_id), None)
+            accepted_before = bool(earlier) and (earlier[0] in ACCEPTED or earlier[2])
+            said[(msg_id, end_to_end_id)] = (tx_status, why, accepted_before)
+
         group = next(c for c in report if tag(c) == "OrgnlGrpInfAndSts")
         msg_id = child_text(group, "OrgnlMsgId")
         group_status = child_text(group, "GrpSts")
@@ -392,33 +451,15 @@ class PayInvoices:
             # payment was rejected, each for its own reason - and is read
             # below, payment by payment.
             for record in self.ledger.values():
-                if record["msg_id"] == msg_id and record["status"] in AWAITING_STATUS:
-                    self.reopen(record, "the bank rejected the whole file: %s"
-                                % (group_reason or "no reason given"))
+                if record["msg_id"] == msg_id:
+                    tell(msg_id, record["invoice"]["number"], FILE_REJECTED,
+                         "the bank rejected the whole file: %s"
+                         % (group_reason or "no reason given"))
             return
         for info in transactions:
-            record = self.record_for(msg_id, child_text(info, "OrgnlEndToEndId"))
-            if record is None:
-                continue
-            tx_status = child_text(info, "TxSts")
-            reason = child_text(info, "StsRsnInf", "Rsn", "Cd")
-            detail = child_text(info, "StsRsnInf", "AddtlInf")
-            if record["status"] in ("scheduled", "notified") and tx_status == "RJCT":
-                # Accepted, and then refused on the day it was to settle: the
-                # bank's second word on it. Nothing was debited and no
-                # statement will show it, so it is owed, and held as a
-                # refusal on acceptance is.
-                self.reopen(record, "%s: %s (refused when it was to settle, after "
-                            "the bank had accepted it)" % (reason, detail))
-                continue
-            if record["status"] not in AWAITING_STATUS:
-                continue
-            if tx_status in ACCEPTED:
-                record.update(status="scheduled", problem="")
-            elif tx_status == "RJCT":
-                # Back to open, and held: paying it again would be rejected
-                # again. Someone has to fix the vendor's bank details first.
-                self.reopen(record, "%s: %s" % (reason, detail))
+            tell(msg_id, child_text(info, "OrgnlEndToEndId"), child_text(info, "TxSts"),
+                 "%s: %s" % (child_text(info, "StsRsnInf", "Rsn", "Cd"),
+                             child_text(info, "StsRsnInf", "AddtlInf")))
 
     def read_notification(self, notification) -> None:
         """camt.054: the money left. Worth knowing; not yet reconciled."""

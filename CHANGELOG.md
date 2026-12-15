@@ -83,6 +83,14 @@ says so where it does.
   seconds to connect and for each read. A system that took the connection and
   said nothing stopped the program for good. `bank_messages.call` now gives
   `NO_ANSWER` for it, as its description said; the rest raise an `OSError`.
+- **`pay_invoices` restarted after a refusal cannot pay twice through a bank
+  that forgets refused files** ([#88]). With mock-bank's
+  `--allow-duplicates`, a payment sent again from a ledger put back after a
+  crash has the MsgId of the one refused, and the bank takes it. Its
+  refusal and its acceptance were each applied as they came: the refusal
+  reopened the invoice, the acceptance found it open and was passed over,
+  and the next run paid it again. `reconcile` now reads every status report
+  first, and the bank's later word on a payment replaces its earlier one.
 - **A line that needs rounding to the cent no longer blocks a correct
   invoice** ([#79]). `invoice_check` added up quantity times price unrounded:
   0.125 at 12.50 is 1.5625, the supplier bills 1.56, and the invoice was
@@ -639,4 +647,5 @@ These differ from the last copies the mocks carried.
 [#80]: https://github.com/rseufert/mock-acme/issues/80
 [#81]: https://github.com/rseufert/mock-acme/issues/81
 [#84]: https://github.com/rseufert/mock-acme/issues/84
+[#88]: https://github.com/rseufert/mock-acme/issues/88
 [#89]: https://github.com/rseufert/mock-acme/issues/89
