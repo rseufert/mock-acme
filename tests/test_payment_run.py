@@ -1396,6 +1396,15 @@ class WhenSomethingAnswersBadly(MocksCase):
         self.assertIn("503", run.statements[0]["error"])
         self.assertEqual(run.problems, [run.statements[0]["error"]])
 
+    def test_an_expired_token_is_fetched_again_for_the_claim(self):
+        """#80: the invoice was not paid in that run."""
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        self.payments.session = SapSession(SAP)         # a token not yet fetched
+        self.payments.session.token = "expired"
+        run = self.payments.run(self.today, "R1")
+        self.assertEqual(self.by_reference(run)["GLX-4711"].status, "accepted",
+                         [i.reason for i in run.items] + run.problems)
+
     def sap_fails_once(self, status=503):
         control(SAP, "POST", "/_mock/faults", {"method": "POST", "match": "/sap/bc/idoc",
                                                "status": status, "count": 1})

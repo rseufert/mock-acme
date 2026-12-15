@@ -86,6 +86,7 @@ import urllib.parse
 import urllib.request
 from decimal import Decimal
 
+from . import net
 from .po_bridge import x12_quantity
 
 PO_SERVICE = "/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV"
@@ -112,23 +113,31 @@ class Sap:
         self.token = None
 
     def request(self, method, path, body=None, content_type="application/json"):
-        headers = {"Accept": "application/json"}
-        if method != "GET":
-            if self.token is None:
-                self.token = self._fetch_token()
-            headers["X-CSRF-Token"] = self.token
-            headers["Content-Type"] = content_type
         if isinstance(body, (dict, list)):
             body = json.dumps(body)
         data = body.encode() if body is not None else None
-        req = urllib.request.Request(self.base + path, data, headers, method=method)
-        with self.http.open(req) as response:
-            return json.loads(response.read())
+        for last in (False, True):
+            headers = {"Accept": "application/json"}
+            if method != "GET":
+                if self.token is None:
+                    self.token = self._fetch_token()
+                headers["X-CSRF-Token"] = self.token
+                headers["Content-Type"] = content_type
+            req = urllib.request.Request(self.base + path, data, headers, method=method)
+            try:
+                with self.http.open(req, timeout=net.TIMEOUT) as response:
+                    return json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                if last or method == "GET" or not net.token_expired(error):
+                    raise
+                # The token expired: SAP did nothing. A new one, and once more (#80).
+                error.close()
+                self.token = None
 
     def _fetch_token(self):
         req = urllib.request.Request(self.base + PO_SERVICE + "/",
                                      headers={"X-CSRF-Token": "Fetch"})
-        with self.http.open(req) as response:
+        with self.http.open(req, timeout=net.TIMEOUT) as response:
             return response.headers["X-CSRF-Token"]
 
     def purchase_order(self, number):
@@ -140,7 +149,7 @@ def edi(base, method, path, body=None):
     req = urllib.request.Request(base + path, method=method,
                                  data=body.encode() if body else None,
                                  headers={"Content-Type": "application/edi-x12"})
-    with urllib.request.urlopen(req) as response:
+    with urllib.request.urlopen(req, timeout=net.TIMEOUT) as response:
         return json.loads(response.read())
 
 

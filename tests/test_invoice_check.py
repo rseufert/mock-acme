@@ -920,6 +920,31 @@ class WhenSapCannotBeAsked(unittest.TestCase):
         self.assertEqual([r["status"] for _, r in self.check.decided], ["posted"])
         self.assertEqual([r["status"] for r in self.check.run()], ["posted"])
 
+    def token_expires_once(self, method, match):
+        control(SAP, "POST", "/_mock/faults", {
+            "match": match, "method": method, "scenario": "csrf", "count": 1})
+
+    def test_an_expired_token_is_fetched_again_for_the_invoice_idoc(self):
+        """#80: it was "not posted", and the invoice was gone."""
+        self.token_expires_once("POST", "/sap/bc/idoc")
+        [posted] = self.check.run()
+        self.assertEqual(posted["status"], "posted", posted)
+        self.assertEqual(len(self.posted_ones()), 1)
+
+    def test_an_expired_token_is_fetched_again_for_the_goods_receipt(self):
+        """#80: the receipt was never posted, and the invoice held for ever."""
+        self.token_expires_once("POST", "A_MaterialDocumentHeader")
+        [posted] = self.check.run()
+        self.assertEqual(posted["status"], "posted", posted)
+
+    def test_a_403_that_is_not_about_the_token_is_not_sent_again(self):
+        control(SAP, "POST", "/_mock/faults", {"match": "/sap/bc/idoc", "method": "POST",
+                                               "status": 403, "count": 1})
+        [refused] = self.check.run()
+        self.assertEqual(refused["status"], "not posted", refused)
+        self.assertIn("403", refused["problems"][0])
+        self.assertEqual(self.posted_ones(), [])
+
     def test_an_idoc_sap_would_not_take_is_sent_again(self):
         self.sap_fails_once("POST", "/sap/bc/idoc")
         [waiting] = self.check.run()
