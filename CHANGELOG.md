@@ -89,6 +89,19 @@ says so where it does.
   blocked, "lines add up to 1.56250, invoice total is 1.56". Each line is now
   rounded to the cent, a half cent up, as the supplier rounds it, before it
   is added up or written into the IDoc.
+- **The PO bridge carries on past an order it cannot confirm, and remembers
+  where it was** ([#77]). An 855 line status it does not know, such as `IP`
+  for a price the supplier changed, raised `KeyError` on every run, so no
+  later order was confirmed either. An ORDRSP that SAP filed in status `51`
+  was reported as confirmed. Each is now held for a person: `posted` is
+  false, `problems` says why, and it is kept in `Bridge.held` and not sent
+  again. The other orders go on. `Bridge(state=...)` keeps the last control
+  number, the 855s not yet in SAP, and those held in a file. Without it a
+  restarted bridge began again at `000000001`, and the supplier refused its
+  next order. Each 855 leaves the file as soon as SAP has it, so a failure
+  on the next one does not send it twice. A state file that is not as
+  written, or from a later version, raises `BadState` naming it. Every
+  result now has `posted` and `problems`.
 
 ## [0.8.0] - 2026-12-14
 
@@ -635,6 +648,7 @@ These differ from the last copies the mocks carried.
 [#74]: https://github.com/rseufert/mock-acme/issues/74
 [#75]: https://github.com/rseufert/mock-acme/issues/75
 [#76]: https://github.com/rseufert/mock-acme/issues/76
+[#77]: https://github.com/rseufert/mock-acme/issues/77
 [#79]: https://github.com/rseufert/mock-acme/issues/79
 [#80]: https://github.com/rseufert/mock-acme/issues/80
 [#81]: https://github.com/rseufert/mock-acme/issues/81
