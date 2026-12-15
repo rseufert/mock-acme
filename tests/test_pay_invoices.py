@@ -12,6 +12,7 @@ import os
 import unittest
 import unittest.mock
 import urllib.request
+from xml.etree import ElementTree as ET
 
 import tests
 from mockacme import pay_invoices
@@ -486,21 +487,66 @@ class ABankThatForgetsWhatItRefused(Paying, unittest.TestCase):
         self.assertEqual(self.statuses()[key], ("paid", ""))
         self.assertEqual(before - self.balance(), 106800)
 
-    def test_the_later_word_on_a_payment_counts_in_either_order(self):
-        """A refusal after an acceptance of the same payment is the refusal
-        on the day it was to settle, and reopens it."""
+    def report(self, msg_id, group_status, *payments):
+        """A pain.002 about one file: its group status, and each payment as
+        (EndToEndId, TxSts, reason code)."""
+        transactions = "".join(
+            "<TxInfAndSts><OrgnlEndToEndId>%s</OrgnlEndToEndId><TxSts>%s</TxSts>%s"
+            "</TxInfAndSts>" % (number, status, "<StsRsnInf><Rsn><Cd>%s</Cd></Rsn>"
+                                "<AddtlInf>said</AddtlInf></StsRsnInf>" % reason
+                                if reason else "")
+            for number, status, reason in payments)
+        group_reason = ("<StsRsnInf><Rsn><Cd>FF01</Cd></Rsn></StsRsnInf>"
+                        if group_status == "RJCT" and not payments else "")
+        return ET.fromstring(
+            "<Document xmlns='urn:iso:std:iso:20022:tech:xsd:pain.002.001.10'>"
+            "<CstmrPmtStsRpt><GrpHdr/><OrgnlGrpInfAndSts><OrgnlMsgId>%s</OrgnlMsgId>"
+            "<GrpSts>%s</GrpSts>%s</OrgnlGrpInfAndSts><OrgnlPmtInfAndSts>%s"
+            "</OrgnlPmtInfAndSts></CstmrPmtStsRpt></Document>"
+            % (msg_id, group_status, group_reason, transactions))[0]
+
+    def test_the_bank_s_later_word_counts_when_read_together(self):
+        """Each order of two reports, read in one reconcile and then in two."""
         [key] = self.invoiced("PO-7089")["new"]
         self.run_.pay()
-        self.run_.reconcile()
-        self.assertEqual(self.statuses()[key], ("scheduled", ""))
         record = self.run_.ledger[key]
-        said = {(record["msg_id"], record["invoice"]["number"]): ("ACCP", "", False)}
-        report_refusal = ("RJCT", "AC04: closed", True)
-        said[(record["msg_id"], record["invoice"]["number"])] = report_refusal
-        self.run_.apply_statuses(said)
-        self.assertEqual(self.statuses()[key][0], "open")
-        self.assertIn("after the bank had accepted it", self.statuses()[key][1])
-
+        msg_id, number = record["msg_id"], record["invoice"]["number"]
+        accepted = ("ACPT", "ACCP", "")
+        refused = ("RJCT", "RJCT", "AC04")
+        for first, second, expected in (
+                (refused, accepted, "scheduled"),
+                (accepted, refused, "open"),             # refused when it was to settle
+                (accepted, ("PDNG", "PDNG", ""), "scheduled"),
+                (refused, ("PDNG", "PDNG", ""), "open"),
+                (accepted, ("ACPT", "", ""), "scheduled"),
+                (accepted, "file rejected", "scheduled"),  # about another copy
+                ("file rejected", accepted, "scheduled"),
+                (refused, "file rejected", "open")):
+            for together in (True, False):
+                with self.subTest(first=first, second=second, together=together):
+                    record.update(status="submitted", problem="")
+                    reports = [self.report(msg_id, "RJCT") if word == "file rejected"
+                               else self.report(msg_id, word[0], (number, word[1], word[2]))
+                               for word in (first, second)]
+                    if together:
+                        said = {}
+                        for report in reports:
+                            self.run_.read_status_report(report, said)
+                        self.run_.apply_statuses(said)
+                    else:
+                        for report in reports:
+                            self.run_.read_status_report(report)
+                    # Read apart, a refusal has reopened the invoice before the
+                    # acceptance came, as on main. `reconcile` reads the whole
+                    # mailbox each time, so once the acceptance is there the
+                    # two are read together, and that is the answer that holds.
+                    if not together and second == accepted and first != accepted:
+                        expected_here = "open"
+                    else:
+                        expected_here = expected
+                    self.assertEqual(record["status"], expected_here, record["problem"])
+                    if (first, second) == (accepted, refused):
+                        self.assertIn("after the bank had accepted it", record["problem"])
 
 if __name__ == "__main__":
     unittest.main()

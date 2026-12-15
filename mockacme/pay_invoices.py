@@ -431,9 +431,22 @@ class PayInvoices:
 
     def _read_status_report(self, report, said: Dict) -> None:
         def tell(msg_id, end_to_end_id, tx_status, why):
-            earlier = said.pop((msg_id, end_to_end_id), None)
+            # Only an acceptance or a refusal is a word on the payment. Any
+            # other status (PDNG, or none) leaves it where it was, as it
+            # always did, and so replaces nothing (review of #88).
+            if tx_status not in ACCEPTED and tx_status not in ("RJCT", FILE_REJECTED):
+                return
+            key = (msg_id, end_to_end_id)
+            earlier = said.get(key)
             accepted_before = bool(earlier) and (earlier[0] in ACCEPTED or earlier[2])
-            said[(msg_id, end_to_end_id)] = (tx_status, why, accepted_before)
+            if tx_status == FILE_REJECTED and accepted_before:
+                # A file the bank could not read cannot be the refusal on the
+                # day it was to settle. After an acceptance it is about another
+                # copy, as DUPL is: the accepted one is with the bank and will
+                # be debited, and reopening it would pay it twice.
+                return
+            said.pop(key, None)
+            said[key] = (tx_status, why, accepted_before)
 
         group = next(c for c in report if tag(c) == "OrgnlGrpInfAndSts")
         msg_id = child_text(group, "OrgnlMsgId")

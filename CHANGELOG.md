@@ -91,6 +91,9 @@ says so where it does.
   reopened the invoice, the acceptance found it open and was passed over,
   and the next run paid it again. `reconcile` now reads every status report
   first, and the bank's later word on a payment replaces its earlier one.
+  Only an acceptance or a refusal is such a word; any other status leaves
+  the payment as it was. A whole file rejected after an acceptance is about
+  another copy, and changes nothing.
 - **A line that needs rounding to the cent no longer blocks a correct
   invoice** ([#79]). `invoice_check` added up quantity times price unrounded:
   0.125 at 12.50 is 1.5625, the supplier bills 1.56, and the invoice was
