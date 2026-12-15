@@ -13,6 +13,7 @@ purchase order before the invoice is posted.
 import datetime
 import http.cookiejar
 import json
+import os
 import urllib.error
 import urllib.request
 from decimal import Decimal
@@ -27,6 +28,8 @@ SUPPLIER_PART = {"TG11": "WIDGET-001", "TG12": "BRKT-050", "TG14": "GEAR-100"}
 
 # 855 ACK01 line status -> what we tell SAP
 ACK_STATUS = {"IA": "confirmed", "IQ": "short", "IR": "rejected"}
+# What we tell SAP -> the ORDRSP item's ACTION
+ACTION = {"confirmed": "000", "short": "002", "rejected": "003"}
 
 
 class Sap:
@@ -126,7 +129,7 @@ def ordrsp_idoc(po_number, lines):
     """The supplier's confirmation, as the ORDRSP IDoc SAP expects."""
     items = "".join(
         "<E1EDP01><POSEX>%s</POSEX><ACTION>%s</ACTION><MENGE>%.3f</MENGE></E1EDP01>"
-        % (item, {"confirmed": "000", "short": "002", "rejected": "003"}[status], qty)
+        % (item, ACTION[status], qty)
         for item, (status, qty) in sorted(lines.items()))
     return ("<ORDERS05><IDOC BEGIN=\"1\"><EDI_DC40 SEGMENT=\"1\">"
             "<IDOCTYP>ORDERS05</IDOCTYP><MESTYP>ORDRSP</MESTYP><DIRECT>2</DIRECT>"
@@ -134,16 +137,67 @@ def ordrsp_idoc(po_number, lines):
             "</IDOC></ORDERS05>" % (po_number, items))
 
 
+class BadState(ValueError):
+    """A bridge's state file that cannot be what this wrote."""
+
+
+def read_state(path):
+    """(control, pending, held) from a bridge's state file, or `BadState`
+    naming the file. One that is damaged, or from a later version, is not
+    taken as a start from 1, which would send control numbers the supplier
+    has seen."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            kept = json.load(handle)
+    except ValueError as unread:
+        raise BadState("%s is not a bridge's state: %s" % (path, unread))
+    if not isinstance(kept, dict) or kept.get("version") != 1:
+        raise BadState("%s is not version 1 of a bridge's state" % path)
+    control, pending, held = kept.get("control"), kept.get("pending"), kept.get("held")
+    if (isinstance(control, bool) or not isinstance(control, int) or control < 0
+            or not isinstance(pending, list) or not isinstance(held, list)
+            or not all(isinstance(doc, dict) and isinstance(doc.get("reference"), str)
+                       and isinstance(doc.get("payload"), str) for doc in pending)):
+        raise BadState("%s is a bridge's state with control, pending or held not as "
+                       "written: a whole number and two lists of documents" % path)
+    return control, pending, held
+
+
 class Bridge:
     """`now` is the clock the 850s are dated by: called for each one, and the
-    computer's own, in UTC, unless one is given."""
+    computer's own, in UTC, unless one is given.
 
-    def __init__(self, sap, edi_base, our_id, supplier_id, now=None):
+    `state` is a file to keep what a restart must not lose: the last
+    interchange control number, the 855s collected and not yet in SAP, and
+    those held for a person. Without one, a new `Bridge` started its control
+    numbers at 1 again and the supplier refused its next order as one it had
+    seen (#77); it still does, so give one wherever the bridge is restarted.
+    """
+
+    def __init__(self, sap, edi_base, our_id, supplier_id, now=None, state=None):
         self.now = now or (lambda: datetime.datetime.now(datetime.timezone.utc))
         self.sap, self.edi_base = sap, edi_base
         self.our_id, self.supplier_id = our_id, supplier_id
+        self.state = state
         self.control = 0
         self.pending = []
+        # 855s that SAP was not given, or did not post, with why: a person's
+        # to look at, and not sent again, so not a second ORDRSP each run.
+        self.held = []
+        if state and os.path.exists(state):
+            self.control, self.pending, self.held = read_state(state)
+
+    def save(self):
+        if not self.state:
+            return
+        # Written beside the file and swapped in, as payment_run's register is.
+        scratch = self.state + ".writing"
+        with open(scratch, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "control": self.control, "pending": self.pending,
+                       "held": self.held}, handle, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(scratch, self.state)
 
     def _edi(self, method, path, body=None):
         req = urllib.request.Request(self.edi_base + path, method=method,
@@ -156,6 +210,7 @@ class Bridge:
         """Read the PO from SAP and send it to the supplier as an 850."""
         po = self.sap.purchase_order(po_number)
         self.control += 1
+        self.save()             # before it is sent, so a crash cannot reuse it
         return self._edi("POST", "/edi",
                          build_850(po, self.our_id, self.supplier_id, self.control, self.now()))
 
@@ -171,26 +226,56 @@ class Bridge:
         this has no use for them: `invoice_check`, reading the same mailbox
         afterwards, found nothing to check and no invoice was ever posted (#8).
 
-        Returns {po_number: {"lines": ..., "idoc": ..., "exceptions": [...]}}.
+        Returns {po_number: {"lines": ..., "idoc": ..., "posted": ...,
+        "exceptions": [...], "problems": [...]}}. `exceptions` are the items
+        not confirmed as ordered. An order SAP was not given or did not post
+        has `posted` false and `problems` saying why, and is put in `held`:
+
+        - a line status this does not know, as `IP` for a price the supplier
+          changed. It stopped every confirmation, this one and every later
+          one, with a `KeyError` (#77).
+        - an ORDRSP SAP filed in any status but 53. It was reported as
+          confirmed (#77). It is not sent again: SAP has it, and posting it
+          is done there once what stopped it is put right.
         """
         self.pending += [doc for doc in self._edi(
             "GET", "/_mock/mailbox?partner=%s&kind=response" % self.our_id)
             if doc["code"] == "855"]
-        results, still_pending = {}, []
-        for doc in self.pending:
+        self.save()             # collecting took them out of the mailbox
+        results = {}
+        for doc in list(self.pending):
+            # An 855 leaves `pending`, and the file, the moment SAP has it or
+            # it is held, so a failure on a later one, or a crash, does not
+            # send it again (review of #77). One SAP did not take stays.
             po_number = doc["reference"]
             lines = parse_855(doc["payload"])
+            exceptions = [item for item, (status, _) in sorted(lines.items())
+                          if status != "confirmed"]
+            unknown = ["item %s is %s, a line status this does not tell SAP" % (item, status)
+                       for item, (status, _) in sorted(lines.items()) if status not in ACTION]
+            if unknown:
+                self.hold(doc, results, lines, None, exceptions, unknown)
+                continue
             try:
                 receipt = self.sap.request("POST", "/sap/bc/idoc",
                                            ordrsp_idoc(po_number, lines), "application/xml")
             except urllib.error.HTTPError:
-                still_pending.append(doc)          # try again next run
+                continue                            # try again next run
+            if receipt.get("STATUS") != "53":
+                self.hold(doc, results, lines, receipt.get("DOCNUM"), exceptions, [
+                    "SAP filed the ORDRSP as IDoc %s in status %s and did not post it: %s"
+                    % (receipt.get("DOCNUM"), receipt.get("STATUS"),
+                       receipt.get("STATUS_TEXT", ""))])
                 continue
-            results[po_number] = {
-                "lines": lines,
-                "idoc": receipt["DOCNUM"],
-                "exceptions": [item for item, (status, _) in sorted(lines.items())
-                               if status != "confirmed"],
-            }
-        self.pending = still_pending
+            results[po_number] = {"lines": lines, "idoc": receipt["DOCNUM"], "posted": True,
+                                  "exceptions": exceptions, "problems": []}
+            self.pending.remove(doc)
+            self.save()
         return results
+
+    def hold(self, doc, results, lines, idoc, exceptions, problems):
+        results[doc["reference"]] = {"lines": lines, "idoc": idoc, "posted": False,
+                                     "exceptions": exceptions, "problems": problems}
+        self.held.append({"document": doc, "problems": problems})
+        self.pending.remove(doc)
+        self.save()

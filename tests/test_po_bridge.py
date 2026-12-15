@@ -9,10 +9,13 @@ The walkthrough: https://rickseufert.com/blog/2026/09/24/testing-an-sap-to-edi-i
 """
 import json
 import os
+import tempfile
 import unittest
+import unittest.mock
+import urllib.error
 import urllib.request
 
-from mockacme.po_bridge import PO_SERVICE, Bridge, Sap
+from mockacme.po_bridge import PO_SERVICE, BadState, Bridge, Sap
 
 SAP = os.environ.get("SAP_URL", "http://127.0.0.1:8000")
 EDI = os.environ.get("EDI_URL", "http://127.0.0.1:8080")
@@ -45,6 +48,15 @@ class PurchaseOrderToSupplier(unittest.TestCase):
                 {"Material": "TG12", "OrderQuantity": "40", "NetPriceAmount": "4.15",
                  "PurchaseOrderQuantityUnit": "PC", "Plant": "1010"},
             ]})["d"]["PurchaseOrder"]
+
+    def another_order(self, price="12.50"):
+        return self.sap.request("POST", PO_SERVICE + "/A_PurchaseOrder", {
+            "PurchaseOrderType": "NB", "CompanyCode": "1710",
+            "PurchasingOrganization": "1710", "PurchasingGroup": "001",
+            "Supplier": "1000012", "DocumentCurrency": "USD",
+            "to_PurchaseOrderItem": [
+                {"Material": "TG11", "OrderQuantity": "10", "NetPriceAmount": price,
+                 "PurchaseOrderQuantityUnit": "PC", "Plant": "1010"}]})["d"]["PurchaseOrder"]
 
     def supplier_behaves(self, behaviour):
         control(EDI, "PATCH", "/_mock/partners/ACME", {"behaviour": behaviour})
@@ -91,6 +103,102 @@ class PurchaseOrderToSupplier(unittest.TestCase):
 
         self.assertEqual(self.bridge.receive(), {})
         self.assertEqual(self.ordrsp_idocs(), [])
+
+    def test_a_line_status_it_does_not_know_holds_that_order_and_the_rest_go_on(self):
+        """#77: a disputed price, `ACK*IP`, raised KeyError on every run, and no
+        later order was confirmed either."""
+        disputed = self.another_order(price="12.40")    # the supplier sells at 12.50
+        self.bridge.send(disputed)
+        self.bridge.send(self.po)
+        results = self.bridge.receive()
+        self.assertEqual((results[self.po]["posted"], results[self.po]["exceptions"]),
+                         (True, []))
+        held = results[disputed]
+        self.assertEqual((held["posted"], held["idoc"], held["exceptions"]),
+                         (False, None, ["00010"]))
+        self.assertIn("item 00010 is IP", held["problems"][0])
+        self.assertEqual(len(self.ordrsp_idocs()), 1)
+        self.assertEqual([h["document"]["reference"] for h in self.bridge.held], [disputed])
+        self.assertEqual(self.bridge.receive(), {}, "held, and not tried again")
+
+    def test_an_ordrsp_sap_did_not_post_is_not_reported_as_confirmed(self):
+        """#77: filed in status 51, it was reported confirmed with no exceptions."""
+        control(SAP, "POST", "/_mock/idoc-posting", {
+            "mestyp": "ORDRSP", "status": "51", "message": "Order is locked", "count": 1})
+        self.bridge.send(self.po)
+        result = self.bridge.receive()[self.po]
+        self.assertEqual(result["posted"], False)
+        self.assertTrue(result["idoc"])
+        self.assertIn("status 51", result["problems"][0])
+        self.assertIn("Order is locked", result["problems"][0])
+        self.assertEqual(len(self.bridge.held), 1)
+        self.assertEqual(self.bridge.receive(), {}, "SAP has it: not sent again")
+        self.assertEqual(len(self.ordrsp_idocs()), 1)
+
+    def test_a_restarted_bridge_goes_on_from_its_control_number_and_its_855s(self):
+        """#77: a new Bridge started at 000000001 again, and the supplier
+        refused its next order as one it had seen."""
+        state = os.path.join(tempfile.mkdtemp(), "bridge.json")
+        self.addCleanup(lambda: os.path.exists(state) and os.remove(state))
+        first = Bridge(self.sap, EDI, our_id="ACME", supplier_id="MOCKEDI", state=state)
+        self.assertTrue(first.send(self.po)["accepted"])
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "status": 503, "count": 1})
+        self.assertEqual(first.receive(), {})       # collected, and SAP was down
+
+        again = Bridge(self.sap, EDI, our_id="ACME", supplier_id="MOCKEDI", state=state)
+        self.assertEqual((again.control, len(again.pending)), (1, 1))
+        later = self.another_order()
+        self.assertTrue(again.send(later)["accepted"])
+        results = again.receive()
+        self.assertEqual(sorted(results), sorted([self.po, later]))
+        self.assertTrue(all(r["posted"] for r in results.values()))
+        with open(state, encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle),
+                             {"version": 1, "control": 2, "pending": [], "held": []})
+
+    def state_file(self):
+        state = os.path.join(tempfile.mkdtemp(), "bridge.json")
+        self.addCleanup(lambda: os.path.exists(state) and os.remove(state))
+        return state
+
+    def test_an_855_sap_has_is_not_sent_again_after_a_failure_on_the_next(self):
+        """Review of #77: SAP posted the first ORDRSP, the second request had
+        no answer, and the next run, from the file, posted both again."""
+        state = self.state_file()
+        bridge = Bridge(self.sap, EDI, our_id="ACME", supplier_id="MOCKEDI", state=state)
+        later = self.another_order()
+        bridge.send(self.po)
+        bridge.send(later)
+        real, posts = self.sap.request, []
+
+        def request(method, path, body=None, content_type="application/json"):
+            if method == "POST" and path == "/sap/bc/idoc":
+                posts.append(path)
+                if len(posts) == 2:
+                    raise urllib.error.URLError("timed out")
+            return real(method, path, body, content_type)
+        with unittest.mock.patch.object(self.sap, "request", request):
+            with self.assertRaises(urllib.error.URLError):
+                bridge.receive()
+        again = Bridge(self.sap, EDI, our_id="ACME", supplier_id="MOCKEDI", state=state)
+        self.assertEqual(len(again.pending), 1)
+        self.assertEqual(len(again.receive()), 1)
+        self.assertEqual(sorted(control(SAP, "GET", "/sap/bc/idoc/" + i["docnum"])["payload"]
+                                .split("<BELNR>")[1].split("<")[0]
+                                for i in self.ordrsp_idocs()), sorted([self.po, later]))
+
+    def test_a_state_file_not_as_written_is_refused_by_name(self):
+        state = self.state_file()
+        for text in ('{"version": 2, "control": 1, "pending": [], "held": []}', "", "{}",
+                     "[]", '{"version": 1, "control": "7", "pending": [], "held": []}',
+                     '{"version": 1, "control": 7, "pending": [1], "held": []}'):
+            with self.subTest(text=text):
+                with open(state, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                with self.assertRaises(BadState) as refused:
+                    Bridge(self.sap, EDI, our_id="ACME", supplier_id="MOCKEDI", state=state)
+                self.assertIn(state, str(refused.exception))
 
     def test_an_expired_token_is_fetched_again(self):
         """#80: the confirmation waited for the next run."""
