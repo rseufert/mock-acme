@@ -168,6 +168,14 @@ def odata(base: str, path: str, **query) -> List[Dict]:
     return rows
 
 
+def credit_memo(row: Dict) -> bool:
+    """Whether an open supplier item is a credit memo: a debit on the
+    supplier's account, `DebitCreditCode` `S`. An invoice is `H`. The amount's
+    sign says nothing: SAP stores it unsigned and lets the code say the side,
+    so a row with no code is read as an invoice, as it always was."""
+    return row.get("DebitCreditCode") == "S"
+
+
 def to_sap_date(day: datetime.date) -> str:
     """A date as OData V2 writes one in JSON: `/Date(1788220800000)/`."""
     return "/Date(%d)/" % ((day - datetime.date(1970, 1, 1)).days * 86400000)
@@ -508,8 +516,31 @@ class PaymentRun:
 
     def select(self, run_on: datetime.date) -> List[Item]:
         items = []
+        # A supplier's credit memo, by supplier: what they owe back (#95).
+        credits: Dict[str, List[Tuple[str, Decimal, str]]] = {}
         for row in odata(self.sap, ITEMS, **{"$filter": OPEN_SUPPLIER_ITEMS}):
             due = sap_date(row.get("NetDueDate"))
+            if credit_memo(row):
+                # A debit on the supplier's account: money they owe back, not
+                # money owed to them. It was paid to them with abs() as one
+                # more invoice. Due or not, it is theirs to settle against
+                # what is owed them, so it is noted whatever its date.
+                amount = abs(Decimal(row["AmountInTransactionCurrency"])).quantize(
+                    Decimal("0.01"))
+                credits.setdefault(row["Supplier"], []).append(
+                    (row["AccountingDocument"], amount, row["TransactionCurrency"]))
+                # In the run's list, so that money owed back is seen even by a
+                # run with nothing of that supplier's to pay.
+                items.append(Item(
+                    document="%s/%s/%s" % (row["CompanyCode"], row["FiscalYear"],
+                                           row["AccountingDocument"]),
+                    supplier=row["Supplier"], currency=row["TransactionCurrency"],
+                    due_on=due.isoformat() if due else "", amount=str(amount),
+                    status="skipped",
+                    reason="a credit memo of %s %s: money supplier %s owes back, which "
+                           "this run does not pay" % (amount, row["TransactionCurrency"],
+                                                      row["Supplier"])))
+                continue
             if due is None or due > run_on:
                 continue
             item = Item(document="%s/%s/%s" % (row["CompanyCode"], row["FiscalYear"],
@@ -523,6 +554,20 @@ class PaymentRun:
             item.run_date = claimed_on.isoformat() if claimed_on else ""
             self.complete(item, row)
             items.append(item)
+        # SAP's F110 nets a supplier's credit memos against their invoices and
+        # pays the difference. This run pays whole invoices, one payment each,
+        # and SAP clears each by its reference, so it cannot pay a difference:
+        # a supplier with a credit memo open is paid nothing, and left for a
+        # person to settle, rather than paid more than they are owed (#95).
+        for item in items:
+            owed_back = credits.get(item.supplier)
+            if owed_back and item.status == "selected":
+                item.status, item.reason = "skipped", (
+                    "supplier %s has %s open, which SAP's payment run would net "
+                    "against this invoice; this run pays whole invoices only, so it "
+                    "is left for a person" % (item.supplier, "; ".join(
+                        "credit memo %s of %s %s" % (document, amount, currency)
+                        for document, amount, currency in owed_back)))
         items.sort(key=lambda i: (i.supplier, i.reference, i.document))
         # Two suppliers may use the same invoice number; two payments in one
         # file must not share an EndToEndId, or the pain.002 cannot say which.

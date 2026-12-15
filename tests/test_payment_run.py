@@ -1382,6 +1382,68 @@ class TheRegisterItself(unittest.TestCase):
         self.assertIn("version is 2", str(refused.exception))
 
 
+class ASupplierCreditMemo(MocksCase):
+    """#95: a supplier's credit memo was paid to them as one more invoice."""
+
+    def with_a_credit_memo(self, supplier, amount, code="S"):
+        """SAP's open items, and one more: a credit memo, a debit on the
+        supplier's account. mock-sap posts no supplier credit memo (an INVOIC
+        for less than nothing is status 51), so it is added to what SAP's list
+        of open items answers, the way SAP would show one."""
+        real = payment_run_module.odata
+
+        def odata(base, path, **query):
+            rows = real(base, path, **query)
+            if path == ITEMS and rows:
+                memo = dict(rows[0], Supplier=supplier, AccountingDocument="5100009999",
+                            AmountInTransactionCurrency=amount, DebitCreditCode=code,
+                            PaymentRunID="", PaymentRunDate=None)
+                rows = rows + [memo]
+            return rows
+        return unittest.mock.patch.object(payment_run_module, "odata", odata)
+
+    def test_it_is_not_paid_and_its_suppliers_invoices_are_left_for_a_person(self):
+        """1,200.00 owed and 300.00 owed back: 1,500.00 was paid."""
+        self.sap.invoice(GLOBEX, "GLX-4711", "1200.00")
+        self.sap.invoice(UMBRELLA, "UMB-0815", "238.00")
+        with self.with_a_credit_memo(GLOBEX, "300.00"):
+            run = self.payments.run(self.today, "R1")
+        items = self.by_reference(run)
+        # The credit memo is listed too, with no supplier reference of its own.
+        self.assertEqual({r: i.status for r, i in items.items()},
+                         {"": "skipped", "GLX-4711": "skipped", "UMB-0815": "accepted"},
+                         [i.reason for i in run.items] + run.problems)
+        self.assertIn("credit memo", items["GLX-4711"].reason)
+        self.assertIn("300.00", items["GLX-4711"].reason)
+        self.assertEqual(sum(Decimal(i.amount) for i in run.paying()), Decimal("238.00"))
+        [memo] = [i for i in run.items if i.document.endswith("/5100009999")]
+        self.assertEqual((memo.status, memo.amount), ("skipped", "300.00"))
+        self.assertIn("owes back", memo.reason)
+
+    def test_a_credit_memo_with_nothing_else_due_is_still_in_the_run(self):
+        """Money owed back is seen, even with nothing of that supplier's to pay."""
+        self.sap.invoice(UMBRELLA, "UMB-0815", "238.00")
+        with self.with_a_credit_memo(GLOBEX, "300.00"):
+            run = self.payments.run(self.today, "R1")
+        [memo] = [i for i in run.items if i.supplier == GLOBEX]
+        self.assertEqual(memo.status, "skipped")
+        self.assertIn("a credit memo of 300.00", memo.reason)
+        self.assertEqual(self.by_reference(run)["UMB-0815"].status, "accepted")
+
+    def test_a_row_as_sap_writes_it_is_told_by_its_code_alone(self):
+        """mock-sap stores every amount unsigned; the code says the side."""
+        rows = [r for r in payment_run_module.odata(SAP, ITEMS, **{
+                    "$filter": OPEN_SUPPLIER_ITEMS})]
+        self.sap.invoice(GLOBEX, "GLX-4711", "1200.00")
+        [row] = payment_run_module.odata(SAP, ITEMS, **{"$filter": OPEN_SUPPLIER_ITEMS})
+        self.assertEqual(rows, [])
+        self.assertEqual(row["DebitCreditCode"], "H")
+        self.assertGreater(Decimal(row["AmountInTransactionCurrency"]), 0)
+        self.assertFalse(payment_run_module.credit_memo(row))
+        self.assertFalse(payment_run_module.credit_memo(dict(row, DebitCreditCode="")))
+        self.assertTrue(payment_run_module.credit_memo(dict(row, DebitCreditCode="S")))
+
+
 class WhenSomethingAnswersBadly(MocksCase):
     """mock-bank#73's notes: say what went wrong rather than stop or stay silent."""
 

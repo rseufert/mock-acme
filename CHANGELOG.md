@@ -106,6 +106,15 @@ says so where it does.
   as taken only once it is read: one whose document could not be fetched is
   `waiting` and fetched next run, where it was never acknowledged or
   matched. One that is not an invoice is `blocked`.
+- **The payment run does not pay a supplier's credit memo** ([#95]). It took
+  every open supplier item that was due, at its amount with `abs()`, so a
+  credit memo, which is money the supplier owes back, was paid to them as one
+  more invoice. A credit memo (`DebitCreditCode` `S`) is now never paid, and
+  is listed in the run as `skipped`, so money owed back is seen. Every
+  invoice of a supplier with one open is `skipped`, with the credit memos
+  named. SAP's F110 would
+  net them and pay the difference, and this run pays whole invoices only, so
+  it leaves that to a person rather than pay more than is owed.
 - **A line that needs rounding to the cent no longer blocks a correct
   invoice** ([#79]). `invoice_check` added up quantity times price unrounded:
   0.125 at 12.50 is 1.5625, the supplier bills 1.56, and the invoice was
@@ -679,3 +688,4 @@ These differ from the last copies the mocks carried.
 [#84]: https://github.com/rseufert/mock-acme/issues/84
 [#88]: https://github.com/rseufert/mock-acme/issues/88
 [#89]: https://github.com/rseufert/mock-acme/issues/89
+[#95]: https://github.com/rseufert/mock-acme/issues/95
