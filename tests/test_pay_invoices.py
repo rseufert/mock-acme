@@ -388,7 +388,12 @@ class PayingSupplierInvoices(unittest.TestCase):
         before = self.balance()
         self.assertEqual(self.run_.pay(today)["payments"], [key])
         self.run_.reconcile()
-        self.assertEqual(self.statuses()[key], ("scheduled", ""))
+        # The bank runs on the real hour. Before its cut-off it books a payment
+        # for today at once, and the camt.054 makes it `notified`; after it, the
+        # payment settles the next business day and is `scheduled`. Either is
+        # the second payment going ahead, which is what the old messages must
+        # not undo. Asserting `scheduled` alone failed every morning.
+        self.assertIn(self.statuses()[key], [("scheduled", ""), ("notified", "")])
         self.settle()
         self.run_.reconcile()
         self.assertEqual(self.statuses()[key], ("paid", ""))
