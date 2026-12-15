@@ -218,7 +218,7 @@ def read_856(payload):
             if fields[0] == "PRF":
                 po_number = fields[1]
             elif fields[0] == "SN1":
-                shipped[fields[1]] = Decimal(fields[2])
+                shipped[fields[1]] = edi_number(fields[2])
     except (IndexError, ArithmeticError) as unread:
         raise Unreadable(_damage(unread))
     if not po_number:
@@ -268,6 +268,21 @@ def read_810(payload):
     return invoice
 
 
+# The most digits before the point a number in an EDI document may have. X12's
+# numeric elements are at most 18 digits long, quantities and amounts fewer.
+MOST_DIGITS = 18
+
+
+def edi_number(text):
+    """A quantity, price or amount as X12 writes it: digits, perhaps a sign
+    and a point. `Decimal` also reads `NaN`, `Infinity` and `1E+999999`, which
+    passed the reader and then raised in the check on every run (#78)."""
+    value = Decimal(text)
+    if not value.is_finite() or value.adjusted() >= MOST_DIGITS:
+        raise Unreadable("%r is not a quantity, price or amount" % text[:40])
+    return value
+
+
 def _damage(error):
     if isinstance(error, IndexError):
         return "a segment is missing an element"
@@ -293,12 +308,12 @@ def _read_810(payload):
             net = fields[7] if len(fields) > 7 else ""
             invoice["net_days"] = int(net) if net.strip().isdigit() else None
         elif fields[0] == "IT1":
-            invoice["lines"][fields[1]] = (Decimal(fields[2]), Decimal(fields[4]))
+            invoice["lines"][fields[1]] = (edi_number(fields[2]), edi_number(fields[4]))
         elif fields[0] == "TXI":
             if len(fields) > 2 and fields[2].strip():
-                invoice["tax"] += Decimal(fields[2])
+                invoice["tax"] += edi_number(fields[2])
         elif fields[0] == "TDS":
-            invoice["total"] = Decimal(fields[1]) / 100     # two implied decimals
+            invoice["total"] = edi_number(fields[1]) / 100  # two implied decimals
     return invoice
 
 

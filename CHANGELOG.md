@@ -99,7 +99,9 @@ says so where it does.
   `TDS` raised `KeyError: 'total'` on every run, and a good invoice beside
   it was never checked. One with an `IT1` that has no quantity raised once,
   and then both were gone. Each is now `blocked`, saying what it lacks
-  (`read_810` raises `Unreadable`), and the rest are checked. A ship notice
+  (`read_810` raises `Unreadable`), and the rest are checked. A number is
+  read only if it is finite and has at most 18 digits before the point:
+  `NaN`, `Infinity` and `1E+999999` are not quantities. A ship notice
   that cannot be read is said in `unread`. `EInvoices` marks an e-invoice
   as taken only once it is read: one whose document could not be fetched is
   `waiting` and fetched next run, where it was never acknowledged or

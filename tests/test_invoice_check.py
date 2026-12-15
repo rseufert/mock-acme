@@ -863,6 +863,34 @@ class ADocumentThatCannotBeRead(unittest.TestCase):
         self.assertEqual([r["status"] for r in results], ["blocked", "posted"])
         self.assertIn("not a number", results[0]["problems"][0])
 
+    def test_a_quantity_decimal_reads_and_no_check_can_use_is_blocked(self):
+        """Review of #78: NaN, Infinity and 1E+999999 passed the reader, and the
+        check raised on every run."""
+        for quantity in ("NaN", "Infinity", "1E+999999", "-sNaN"):
+            with self.subTest(quantity=quantity):
+                self.setUp()
+                with self.with_a_damaged_copy(
+                        lambda p: re.sub(r"(IT1\*[^*~]*)\*[^*~]*", r"\1*" + quantity, p)):
+                    results = self.check.run()
+                self.assertEqual([r["status"] for r in results], ["blocked", "posted"])
+                self.assertIn("is not a quantity", results[0]["problems"][0])
+                self.assertEqual((self.check.run(), self.check.pending), ([], []))
+
+    def test_a_total_or_a_shipped_quantity_of_nan_is_not_read(self):
+        for code, change in (
+                ("810", lambda p: re.sub(r"TDS\*[^~]*~", "TDS*NaN~", p)),
+                ("856", lambda p: re.sub(r"(SN1\*[^*~]*)\*[^*~]*", r"\1*NaN", p))):
+            with self.subTest(code=code):
+                self.setUp()
+                with self.with_a_damaged_copy(change, code=code):
+                    results = self.check.run()
+                if code == "810":
+                    self.assertEqual([r["status"] for r in results], ["blocked", "posted"])
+                    self.assertIn("'NaN' is not", results[0]["problems"][0])
+                else:
+                    self.assertEqual([r["status"] for r in results], ["posted"])
+                    self.assertIn("'NaN' is not", self.check.unread[0])
+
     def test_a_ship_notice_that_cannot_be_read_is_said_and_the_rest_go_on(self):
         with self.with_a_damaged_copy(lambda p: re.sub(r"(SN1\*[^*~]*)\*[^*~]*", r"\1*x", p),
                                       code="856"):
