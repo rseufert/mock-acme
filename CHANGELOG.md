@@ -109,9 +109,10 @@ says so where it does.
 - **The payment run does not pay a supplier's credit memo** ([#95]). It took
   every open supplier item that was due, at its amount with `abs()`, so a
   credit memo, which is money the supplier owes back, was paid to them as one
-  more invoice. A credit memo (`DebitCreditCode` `S`, or a positive amount
-  where SAP gives no code) is now never paid. Every invoice of a supplier
-  with one open is `skipped`, with the credit memos named. SAP's F110 would
+  more invoice. A credit memo (`DebitCreditCode` `S`) is now never paid, and
+  is listed in the run as `skipped`, so money owed back is seen. Every
+  invoice of a supplier with one open is `skipped`, with the credit memos
+  named. SAP's F110 would
   net them and pay the difference, and this run pays whole invoices only, so
   it leaves that to a person rather than pay more than is owed.
 - **A line that needs rounding to the cent no longer blocks a correct

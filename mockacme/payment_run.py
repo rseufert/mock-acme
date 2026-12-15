@@ -170,12 +170,10 @@ def odata(base: str, path: str, **query) -> List[Dict]:
 
 def credit_memo(row: Dict) -> bool:
     """Whether an open supplier item is a credit memo: a debit on the
-    supplier's account (`DebitCreditCode` `S`), which an invoice is not. Read
-    from the amount's sign where SAP gives no code: an invoice is negative."""
-    code = row.get("DebitCreditCode")
-    if code in ("S", "H"):
-        return code == "S"
-    return Decimal(row["AmountInTransactionCurrency"]) > 0
+    supplier's account, `DebitCreditCode` `S`. An invoice is `H`. The amount's
+    sign says nothing: SAP stores it unsigned and lets the code say the side,
+    so a row with no code is read as an invoice, as it always was."""
+    return row.get("DebitCreditCode") == "S"
 
 
 def to_sap_date(day: datetime.date) -> str:
@@ -527,10 +525,21 @@ class PaymentRun:
                 # money owed to them. It was paid to them with abs() as one
                 # more invoice. Due or not, it is theirs to settle against
                 # what is owed them, so it is noted whatever its date.
+                amount = abs(Decimal(row["AmountInTransactionCurrency"])).quantize(
+                    Decimal("0.01"))
                 credits.setdefault(row["Supplier"], []).append(
-                    (row["AccountingDocument"],
-                     abs(Decimal(row["AmountInTransactionCurrency"])).quantize(Decimal("0.01")),
-                     row["TransactionCurrency"]))
+                    (row["AccountingDocument"], amount, row["TransactionCurrency"]))
+                # In the run's list, so that money owed back is seen even by a
+                # run with nothing of that supplier's to pay.
+                items.append(Item(
+                    document="%s/%s/%s" % (row["CompanyCode"], row["FiscalYear"],
+                                           row["AccountingDocument"]),
+                    supplier=row["Supplier"], currency=row["TransactionCurrency"],
+                    due_on=due.isoformat() if due else "", amount=str(amount),
+                    status="skipped",
+                    reason="a credit memo of %s %s: money supplier %s owes back, which "
+                           "this run does not pay" % (amount, row["TransactionCurrency"],
+                                                      row["Supplier"])))
                 continue
             if due is None or due > run_on:
                 continue

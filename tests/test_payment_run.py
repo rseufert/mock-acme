@@ -1409,27 +1409,39 @@ class ASupplierCreditMemo(MocksCase):
         with self.with_a_credit_memo(GLOBEX, "300.00"):
             run = self.payments.run(self.today, "R1")
         items = self.by_reference(run)
+        # The credit memo is listed too, with no supplier reference of its own.
         self.assertEqual({r: i.status for r, i in items.items()},
-                         {"GLX-4711": "skipped", "UMB-0815": "accepted"},
+                         {"": "skipped", "GLX-4711": "skipped", "UMB-0815": "accepted"},
                          [i.reason for i in run.items] + run.problems)
         self.assertIn("credit memo", items["GLX-4711"].reason)
         self.assertIn("300.00", items["GLX-4711"].reason)
         self.assertEqual(sum(Decimal(i.amount) for i in run.paying()), Decimal("238.00"))
-        self.assertNotIn("5100009999", [i.document.rsplit("/", 1)[-1] for i in run.items])
+        [memo] = [i for i in run.items if i.document.endswith("/5100009999")]
+        self.assertEqual((memo.status, memo.amount), ("skipped", "300.00"))
+        self.assertIn("owes back", memo.reason)
 
-    def test_a_credit_memo_is_told_by_its_sign_where_sap_gives_no_code(self):
-        self.sap.invoice(GLOBEX, "GLX-4711", "1200.00")
-        with self.with_a_credit_memo(GLOBEX, "300.00", code=""):
+    def test_a_credit_memo_with_nothing_else_due_is_still_in_the_run(self):
+        """Money owed back is seen, even with nothing of that supplier's to pay."""
+        self.sap.invoice(UMBRELLA, "UMB-0815", "238.00")
+        with self.with_a_credit_memo(GLOBEX, "300.00"):
             run = self.payments.run(self.today, "R1")
-        self.assertEqual(self.by_reference(run)["GLX-4711"].status, "skipped")
+        [memo] = [i for i in run.items if i.supplier == GLOBEX]
+        self.assertEqual(memo.status, "skipped")
+        self.assertIn("a credit memo of 300.00", memo.reason)
+        self.assertEqual(self.by_reference(run)["UMB-0815"].status, "accepted")
 
-    def test_an_invoice_is_not_taken_for_a_credit_memo(self):
-        for code, amount in (("H", "-1200.00"), ("", "-1200.00")):
-            with self.subTest(code=code):
-                self.assertFalse(payment_run_module.credit_memo(
-                    {"DebitCreditCode": code, "AmountInTransactionCurrency": amount}))
-        self.assertTrue(payment_run_module.credit_memo(
-            {"DebitCreditCode": "S", "AmountInTransactionCurrency": "300.00"}))
+    def test_a_row_as_sap_writes_it_is_told_by_its_code_alone(self):
+        """mock-sap stores every amount unsigned; the code says the side."""
+        rows = [r for r in payment_run_module.odata(SAP, ITEMS, **{
+                    "$filter": OPEN_SUPPLIER_ITEMS})]
+        self.sap.invoice(GLOBEX, "GLX-4711", "1200.00")
+        [row] = payment_run_module.odata(SAP, ITEMS, **{"$filter": OPEN_SUPPLIER_ITEMS})
+        self.assertEqual(rows, [])
+        self.assertEqual(row["DebitCreditCode"], "H")
+        self.assertGreater(Decimal(row["AmountInTransactionCurrency"]), 0)
+        self.assertFalse(payment_run_module.credit_memo(row))
+        self.assertFalse(payment_run_module.credit_memo(dict(row, DebitCreditCode="")))
+        self.assertTrue(payment_run_module.credit_memo(dict(row, DebitCreditCode="S")))
 
 
 class WhenSomethingAnswersBadly(MocksCase):
