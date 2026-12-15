@@ -81,6 +81,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape
 
+from . import net
 from .bank_messages import (ACCEPTED, NO_ANSWER, PAIN001, bank_documents, call, child_text,
                            entries, tag)
 
@@ -160,7 +161,7 @@ def odata(base: str, path: str, **query) -> List[Dict]:
     url = base.rstrip("/") + path + "?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
     rows: List[Dict] = []
     while url:
-        with urllib.request.urlopen(url) as response:
+        with urllib.request.urlopen(url, timeout=net.TIMEOUT) as response:
             payload = json.loads(response.read())["d"]
         rows.extend(payload["results"])
         url = payload.get("__next", "")
@@ -1067,7 +1068,7 @@ class PaymentRun:
         def read(path: str) -> Dict:
             request = urllib.request.Request(self.sap.rstrip("/") + path,
                                              headers={"Accept": "application/json"})
-            with urllib.request.urlopen(request) as response:
+            with urllib.request.urlopen(request, timeout=net.TIMEOUT) as response:
                 return json.loads(response.read())
 
         held: Dict[Tuple, Dict] = {}
@@ -1759,18 +1760,26 @@ class SapSession:
 
     def write(self, method: str, path: str, body: str, content_type: str,
               accept: str = "application/json") -> bytes:
-        if not self.token:
-            fetch = urllib.request.Request(
-                self.base + ODATA + "/API_BUSINESS_PARTNER_SRV/",
-                headers={"X-CSRF-Token": "Fetch"})
-            with self.opener.open(fetch) as response:
-                self.token = response.headers.get("X-CSRF-Token", "")
-        request = urllib.request.Request(
-            self.base + path, method=method, data=body.encode("utf-8"),
-            headers={"Content-Type": content_type, "Accept": accept,
-                     "X-CSRF-Token": self.token})
-        with self.opener.open(request) as response:
-            return response.read()
+        for last in (False, True):
+            if not self.token:
+                fetch = urllib.request.Request(
+                    self.base + ODATA + "/API_BUSINESS_PARTNER_SRV/",
+                    headers={"X-CSRF-Token": "Fetch"})
+                with self.opener.open(fetch, timeout=net.TIMEOUT) as response:
+                    self.token = response.headers.get("X-CSRF-Token", "")
+            request = urllib.request.Request(
+                self.base + path, method=method, data=body.encode("utf-8"),
+                headers={"Content-Type": content_type, "Accept": accept,
+                         "X-CSRF-Token": self.token})
+            try:
+                with self.opener.open(request, timeout=net.TIMEOUT) as response:
+                    return response.read()
+            except urllib.error.HTTPError as error:
+                if last or not net.token_expired(error):
+                    raise
+                # The token expired: SAP did nothing. A new one, and once more (#80).
+                error.close()
+                self.token = ""
 
     def post_idoc(self, xml: str) -> Dict:
         """Post an inbound IDoc; what posting it applied, as SAP says.

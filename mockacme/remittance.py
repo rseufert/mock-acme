@@ -30,6 +30,7 @@ import urllib.request
 from decimal import Decimal
 from xml.etree import ElementTree as ET
 
+from mockacme import net
 from mockacme.invoice_check import Sap
 
 # BPR01. `I` is remittance information only - no money moves on this document,
@@ -154,7 +155,7 @@ def send(edi_base, interchange):
     req = urllib.request.Request(edi_base + "/edi", method="POST",
                                  data=interchange.encode(),
                                  headers={"Content-Type": "application/edi-x12"})
-    with urllib.request.urlopen(req) as response:
+    with urllib.request.urlopen(req, timeout=net.TIMEOUT) as response:
         return json.loads(response.read())
 
 

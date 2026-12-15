@@ -73,6 +73,16 @@ says so where it does.
 - **A response the supplier's side did not take is said by the next run**
   ([#75]). After no answer, or a 5xx, it was never said, and neither were the
   ones for the invoices after it.
+- **An expired CSRF token is fetched again** ([#80]). When SAP answers `403`
+  with `x-csrf-token: Required`, every SAP session fetches a new token and
+  sends the request once more. It was taken as a final refusal: an invoice
+  IDoc was "not posted" and the invoice lost, a goods receipt was never
+  posted, and a payment run did not pay the invoice. Any other `403` is still
+  a refusal.
+- **Every request has a time limit** ([#81]): `mockacme.net.TIMEOUT`, 60
+  seconds to connect and for each read. A system that took the connection and
+  said nothing stopped the program for good. `bank_messages.call` now gives
+  `NO_ANSWER` for it, as its description said; the rest raise an `OSError`.
 
 ## [0.8.0] - 2026-12-14
 
@@ -619,5 +629,7 @@ These differ from the last copies the mocks carried.
 [#74]: https://github.com/rseufert/mock-acme/issues/74
 [#75]: https://github.com/rseufert/mock-acme/issues/75
 [#76]: https://github.com/rseufert/mock-acme/issues/76
+[#80]: https://github.com/rseufert/mock-acme/issues/80
+[#81]: https://github.com/rseufert/mock-acme/issues/81
 [#84]: https://github.com/rseufert/mock-acme/issues/84
 [#89]: https://github.com/rseufert/mock-acme/issues/89

@@ -71,7 +71,7 @@ from typing import Dict, List, Optional, Tuple
 from xml.etree import ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
-from . import invoice_check
+from . import invoice_check, net
 
 CAC = "{urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2}"
 CBC = "{urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2}"
@@ -289,7 +289,7 @@ class EInvoices:
     def ask(self, method: str, path: str, body: Optional[bytes] = None) -> bytes:
         request = urllib.request.Request(self.supplier + path, data=body, method=method,
                                          headers={"Content-Type": "application/xml"})
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=net.TIMEOUT) as response:
             return response.read()
 
     def collect(self) -> List[dict]:

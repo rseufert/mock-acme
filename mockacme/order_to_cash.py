@@ -79,7 +79,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Dict, List, Optional, Tuple
 from xml.sax.saxutils import escape, quoteattr
 
-from . import invoice_check, payment_run
+from . import invoice_check, net, payment_run
 from .payment_run import sap_date
 
 ODATA = "/sap/opu/odata/sap"
@@ -320,7 +320,7 @@ class OrderToCash:
     def point(self, method: str, path: str, body: Optional[bytes] = None):
         request = urllib.request.Request(self.access_point + path, data=body, method=method,
                                          headers={"Content-Type": "application/xml"})
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=net.TIMEOUT) as response:
             return json.loads(response.read())
 
     def delivered(self) -> Dict[str, Dict]:

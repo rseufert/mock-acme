@@ -92,6 +92,14 @@ class PurchaseOrderToSupplier(unittest.TestCase):
         self.assertEqual(self.bridge.receive(), {})
         self.assertEqual(self.ordrsp_idocs(), [])
 
+    def test_an_expired_token_is_fetched_again(self):
+        """#80: the confirmation waited for the next run."""
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "scenario": "csrf", "count": 1})
+        self.bridge.send(self.po)
+        self.assertIn(self.po, self.bridge.receive())
+        self.assertEqual(len(self.ordrsp_idocs()), 1)
+
     def test_sap_outage_does_not_lose_the_confirmation(self):
         control(SAP, "POST", "/_mock/faults", {
             "match": "/sap/bc/idoc", "method": "POST", "status": 503,

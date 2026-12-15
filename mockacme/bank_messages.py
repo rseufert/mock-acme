@@ -13,6 +13,8 @@ import urllib.request
 from typing import Dict, List
 from xml.etree import ElementTree as ET
 
+from . import net
+
 PAIN001 = "urn:iso:std:iso:20022:tech:xsd:pain.001.001.09"
 
 # A pain.002 status that means the bank has taken the payment on. Anything
@@ -36,7 +38,7 @@ def call(base: str, method: str, path: str, body=None, content_type: str = ""):
     if content_type:
         request.add_header("Content-Type", content_type)
     try:
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=net.TIMEOUT) as response:
             return response.status, response.read()
     except urllib.error.HTTPError as error:
         return error.code, error.read()
