@@ -521,10 +521,9 @@ class InvoiceCheck:
             try:
                 self.receipts.append(self.receive(po_number, shipment, lines))
             except urllib.error.HTTPError as error:
-                # A 5xx is SAP saying it could not, and the receipt is tried
-                # again; anything else is SAP saying no, which trying again
-                # does not change.
-                again = error.code >= 500
+                # Tried again unless SAP said no to the receipt itself, which
+                # trying again does not change.
+                again = net.try_again(error)
                 self.receipts.append({"po": po_number, "shipment": shipment, "problem":
                                       "SAP answered %d to its goods receipt, so it was %s"
                                       % (error.code, "kept for the next run" if again
@@ -727,11 +726,11 @@ class InvoiceCheck:
         try:
             po = self.sap.purchase_order(invoice["po"])
         except urllib.error.HTTPError as error:
-            if error.code >= 500:
+            if net.try_again(error):
                 return waiting("SAP answered %d to reading purchase order %s"
                                % (error.code, invoice["po"]), error), unanswered
-            # SAP answered, and the answer is that it has no such order, or will
-            # not show it. Trying again changes nothing; a person has to look.
+            # SAP answered, and the answer is that it has no such order. Trying
+            # again changes nothing; a person has to look.
             result.update(status="blocked", problems=[
                 "SAP answered %d to reading purchase order %s"
                 % (error.code, invoice["po"])])
@@ -769,9 +768,9 @@ class InvoiceCheck:
             receipt = self.sap.request("POST", "/sap/bc/idoc",
                                        invoic_idoc(invoice, po), "application/xml")
         except urllib.error.HTTPError as error:
-            if error.code >= 500:
-                # SAP answered that it could not, so it holds nothing and the
-                # same IDoc can be sent again.
+            if net.try_again(error):
+                # SAP answered that it could not, or would not for us just now,
+                # so it holds nothing and the same IDoc can be sent again.
                 return waiting("SAP answered %d to the invoice IDoc" % error.code,
                                error), False
             result.update(status="not posted", problems=[

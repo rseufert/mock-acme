@@ -915,6 +915,42 @@ class WhenSapCannotBeAsked(unittest.TestCase):
             "match": match, "method": method, "status": 503,
             "message": "No dialog work process available", "count": count})
 
+    def refused_login(self, match, method="POST", status=401):
+        control(SAP, "POST", "/_mock/faults", {
+            "match": match, "method": method, "status": status,
+            "message": "Logon failed"})
+
+    def test_a_refused_login_loses_nothing_wherever_it_comes(self):
+        """#110: a password that changed is no fault of the invoice's."""
+        for method, match, status, said in (
+                ("POST", "/sap/bc/idoc", 401, "waiting"),
+                ("GET", "A_PurchaseOrder", 401, "waiting"),
+                # The invoice waits because its shipment is not received.
+                ("POST", "A_MaterialDocumentHeader", 401, "held"),
+                ("POST", "/sap/bc/idoc", 403, "waiting"),
+                ("POST", "/sap/bc/idoc", 408, "waiting"),
+                ("POST", "/sap/bc/idoc", 429, "waiting")):
+            with self.subTest(match=match, status=status):
+                self.setUp()
+                self.refused_login(match, method, status)
+                for _run in range(2):           # for as long as it lasts
+                    [result] = self.check.run()
+                    self.assertEqual(result["status"], said, result)
+                    self.assertIn("kept for the next run", result["problems"][0])
+                self.assertIn(str(status), result["problems"][0] if said == "waiting"
+                              else self.check.receipts[-1]["problem"])
+                control(SAP, "DELETE", "/_mock/faults")
+                [result] = self.check.run()
+                self.assertEqual((result["status"], result["problems"]), ("posted", []))
+                self.assertEqual(self.check.run(), [])
+                self.assertEqual(len(self.posted_ones()), 1)
+
+    def test_a_refusal_of_the_invoice_itself_is_final(self):
+        self.refused_login("/sap/bc/idoc", status=400)
+        [result] = self.check.run()
+        self.assertEqual(result["status"], "not posted")
+        self.assertEqual(self.check.run(), [])
+
     def invoice_idocs(self):
         return control(SAP, "GET", "/_mock/idocs?mestyp=INVOIC")["results"]
 
@@ -1032,11 +1068,13 @@ class WhenSapCannotBeAsked(unittest.TestCase):
         [posted] = self.check.run()
         self.assertEqual(posted["status"], "posted", posted)
 
-    def test_a_403_that_is_not_about_the_token_is_not_sent_again(self):
+    def test_a_403_that_is_not_about_the_token_is_not_sent_again_at_once(self):
+        """Only a token is put right by asking again. Anything else about the
+        login takes a person, so the invoice waits for the next run (#110)."""
         control(SAP, "POST", "/_mock/faults", {"match": "/sap/bc/idoc", "method": "POST",
                                                "status": 403, "count": 1})
         [refused] = self.check.run()
-        self.assertEqual(refused["status"], "not posted", refused)
+        self.assertEqual(refused["status"], "waiting", refused)
         self.assertIn("403", refused["problems"][0])
         self.assertEqual(self.posted_ones(), [])
 

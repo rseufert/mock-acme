@@ -78,7 +78,7 @@ says so where it does.
   sends the request once more. It was taken as a final refusal: an invoice
   IDoc was "not posted" and the invoice lost, a goods receipt was never
   posted, and a payment run did not pay the invoice. Any other `403` is still
-  a refusal.
+  a refusal, and is not sent again at once.
 - **Every request has a time limit** ([#81]): `mockacme.net.TIMEOUT`, 60
   seconds to connect and for each read. A system that took the connection and
   said nothing stopped the program for good. `bank_messages.call` now gives
@@ -162,6 +162,14 @@ says so where it does.
   with the old reason until somebody cleared it. A message about the file an
   open invoice would be paid in next is now read as about that invoice, and
   the ledger catches up: here, to `paid`.
+- **An SAP that refuses our login no longer loses the invoice being posted**
+  ([#110]). `invoice_check` took every `4xx` as a final no. After a password
+  changed, each invoice that arrived was "not posted", or "blocked" if it was
+  the order that could not be read, and dropped, and a shipment was never
+  received. `401`, `403`, `408` and `429` say nothing about the document, so it
+  now waits for the next run, as it does after a `5xx`. A response over
+  e-invoicing that is refused that way is said again too. A `400` is final, as
+  before.
 - **An ORDRSP SAP did not answer is held, not sent twice** ([#98]). With a
   time limit on every request, an ORDRSP that ran out of time raised out of
   `Bridge.receive`, which stopped the run, and the next run sent it again,
@@ -730,3 +738,4 @@ These differ from the last copies the mocks carried.
 [#98]: https://github.com/rseufert/mock-acme/issues/98
 [#100]: https://github.com/rseufert/mock-acme/issues/100
 [#102]: https://github.com/rseufert/mock-acme/issues/102
+[#110]: https://github.com/rseufert/mock-acme/issues/110
