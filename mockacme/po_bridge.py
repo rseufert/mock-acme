@@ -49,7 +49,11 @@ class Sap:
             headers = {"Accept": "application/json"}
             if method != "GET":
                 if self.token is None:
-                    self.token = self._fetch_token()
+                    try:
+                        self.token = self._fetch_token()
+                    except (urllib.error.URLError, OSError) as error:
+                        # The write was never sent, whatever the fetch got.
+                        raise NotSent(error)
                 headers["X-CSRF-Token"] = self.token
                 headers["Content-Type"] = content_type
             req = urllib.request.Request(self.base + path, data, headers, method=method)
@@ -139,6 +143,11 @@ def ordrsp_idoc(po_number, lines):
 
 class BadState(ValueError):
     """A bridge's state file that cannot be what this wrote."""
+
+
+class NotSent(urllib.error.URLError):
+    """A write that was never sent: the CSRF token it needs could not be
+    fetched. `reason` is what the fetch got (#98)."""
 
 
 def report(results, po_number, result):
@@ -269,6 +278,12 @@ class Bridge:
           is done there once what stopped it is put right.
         - an ORDRSP SAP refused with any other 4xx, such as a 400 for the IDoc.
           It was sent again on every run, for ever, and nothing said so (#100).
+        - an ORDRSP sent to SAP that did not answer, or that a gateway
+          answered for with a 502 or 504 (`net.may_be_done`). SAP may have
+          it, and a second copy would confirm the order twice (#98). It
+          stopped the run, and the next one sent it again. One that never
+          reached SAP (`net.never_sent`: the connection refused, or the CSRF
+          token not fetched) waits instead, as after a 5xx.
 
         Two 855s for one order in one run are both sent to SAP, in the order
         they came. The result is the later one's, and what each before it
@@ -308,6 +323,11 @@ class Bridge:
                                            ordrsp_idoc(po_number, lines), "application/xml")
             except urllib.error.HTTPError as error:
                 said = _said(error)
+                if net.may_be_done(error):
+                    self.hold(doc, results, lines, None, exceptions, [
+                        "SAP's gateway answered %d to the ORDRSP, so SAP may have it, and "
+                        "it was not sent again: %s" % (error.code, said)])
+                    continue
                 if net.try_again(error):
                     # SAP could not, this time, or refused who asked and not
                     # what was sent: the 855 stays, and is tried again.
@@ -322,6 +342,23 @@ class Bridge:
                 self.hold(doc, results, lines, None, exceptions, [
                     "SAP refused the ORDRSP with %d, and it was not sent again: %s"
                     % (error.code, said)])
+                continue
+            except (urllib.error.URLError, OSError) as error:
+                if net.never_sent(error):
+                    # It did not reach SAP: SAP has nothing, and it waits.
+                    waiting.add(po_number)
+                    report(results, po_number, {
+                        "lines": lines, "idoc": None, "posted": False, "waiting": True,
+                        "exceptions": exceptions, "problems": [
+                            "the ORDRSP did not reach SAP, so it was kept for the next "
+                            "run: %s" % getattr(error, "reason", error)]})
+                    continue
+                # Sent, and no answer: SAP may have it. Sent again, SAP would take a
+                # second confirmation of the order. It stopped the run, and
+                # the next one sent it again (#98).
+                self.hold(doc, results, lines, None, exceptions, [
+                    "SAP did not answer the ORDRSP, so SAP may have it, and it was not "
+                    "sent again: %s" % getattr(error, "reason", error)])
                 continue
             if receipt.get("STATUS") != "53":
                 self.hold(doc, results, lines, receipt.get("DOCNUM"), exceptions, [

@@ -7,14 +7,18 @@ mocks that are already running.
 
 The walkthrough: https://rickseufert.com/blog/2026/09/24/testing-an-sap-to-edi-integration
 """
+import contextlib
 import json
 import os
 import tempfile
+import time
 import unittest
 import unittest.mock
 import urllib.error
 import urllib.request
 
+from mockacme import net
+from tests.test_order_to_cash import closed_port
 from mockacme.po_bridge import PO_SERVICE, BadState, Bridge, Sap
 
 SAP = os.environ.get("SAP_URL", "http://127.0.0.1:8000")
@@ -177,17 +181,18 @@ class PurchaseOrderToSupplier(unittest.TestCase):
             if method == "POST" and path == "/sap/bc/idoc":
                 posts.append(path)
                 if len(posts) == 2:
-                    raise urllib.error.URLError("timed out")
+                    raise TimeoutError("timed out")     # sent, and no answer
             return real(method, path, body, content_type)
         with unittest.mock.patch.object(self.sap, "request", request):
-            with self.assertRaises(urllib.error.URLError):
-                bridge.receive()
+            results = bridge.receive()
+        # #98: no answer to what was sent is held, since SAP may have it,
+        # where it stopped the run and the next one sent it again.
+        self.assertEqual((results[self.po]["posted"], results[later]["posted"]),
+                         (True, False))
         again = Bridge(self.sap, EDI, our_id="ACME", supplier_id="MOCKEDI", state=state)
-        self.assertEqual(len(again.pending), 1)
-        self.assertEqual(len(again.receive()), 1)
-        self.assertEqual(sorted(control(SAP, "GET", "/sap/bc/idoc/" + i["docnum"])["payload"]
-                                .split("<BELNR>")[1].split("<")[0]
-                                for i in self.ordrsp_idocs()), sorted([self.po, later]))
+        self.assertEqual((len(again.pending), len(again.held)), (0, 1))
+        self.assertEqual(again.receive(), {})
+        self.assertEqual(len(self.ordrsp_idocs()), 1)
 
     def test_a_state_file_not_as_written_is_refused_by_name(self):
         state = self.state_file()
@@ -279,6 +284,73 @@ class PurchaseOrderToSupplier(unittest.TestCase):
         idocs = sorted(self.ordrsp_idocs(), key=lambda i: i["docnum"])
         self.assertEqual(len(idocs), 2)
         self.assertEqual(idocs[-1]["docnum"], result["idoc"])
+
+    def test_an_ordrsp_sap_took_without_answering_in_time_is_not_sent_again(self):
+        """#98: the time ran out after SAP had it, the run stopped, and the
+        next run confirmed the order a second time."""
+        later = self.another_order()
+        self.bridge.send(self.po)
+        self.bridge.send(later)
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "scenario": "slow", "count": 1})
+        with unittest.mock.patch.object(net, "TIMEOUT", 0.5):
+            results = self.bridge.receive()
+        held = results[self.po]
+        self.assertEqual((held["posted"], held["waiting"]), (False, False))
+        self.assertIn("SAP did not answer the ORDRSP, so SAP may have it", held["problems"][0])
+        self.assertTrue(results[later]["posted"], "and the run goes on")
+        time.sleep(3.5)                 # SAP finishes the slow one
+        self.assertEqual(self.bridge.receive(), {}, "held, and not sent again")
+        self.assertEqual(len(self.ordrsp_idocs()), 2, "one for each order")
+
+    def test_an_ordrsp_that_never_reached_sap_waits_and_is_sent_next_run(self):
+        """Review of #114: SAP switched off held every 855 for good, as one
+        SAP might have, though nothing reached it."""
+        later = self.another_order()
+        self.bridge.send(self.po)
+        self.bridge.send(later)
+        self.bridge.sap = Sap(closed_port())
+        results = self.bridge.receive()
+        for po in (self.po, later):
+            self.assertEqual((results[po]["posted"], results[po]["waiting"]), (False, True))
+            self.assertIn("did not reach SAP", results[po]["problems"][0])
+        self.assertEqual((len(self.bridge.pending), self.bridge.held), (2, []))
+        self.bridge.sap = self.sap
+        self.assertTrue(all(r["posted"] for r in self.bridge.receive().values()))
+        self.assertEqual(len(self.ordrsp_idocs()), 2)
+
+    def test_a_token_that_could_not_be_fetched_waits(self):
+        """Review of #114: the write is never sent, whatever the fetch got."""
+        for how in ("504", "timeout"):
+            with self.subTest(how=how):
+                self.setUp()
+                self.bridge.send(self.po)
+                if how == "504":
+                    control(SAP, "POST", "/_mock/faults", {
+                        "match": PO_SERVICE + "/", "method": "GET", "status": 504,
+                        "message": "Gateway Time-out", "count": 1})
+                    patch = contextlib.nullcontext()
+                else:
+                    patch = unittest.mock.patch.object(
+                        self.sap, "_fetch_token", side_effect=TimeoutError("timed out"))
+                self.sap.token = None
+                with patch:
+                    waiting = self.bridge.receive()[self.po]
+                self.assertEqual((waiting["posted"], waiting["waiting"]), (False, True))
+                self.assertEqual((len(self.bridge.pending), self.bridge.held), (1, []))
+                self.assertTrue(self.bridge.receive()[self.po]["posted"])
+                self.assertEqual(len(self.ordrsp_idocs()), 1)
+
+    def test_a_gateway_that_gave_up_is_no_answer(self):
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "status": 504,
+            "message": "Gateway Time-out", "count": 1})
+        self.bridge.send(self.po)
+        held = self.bridge.receive()[self.po]
+        self.assertEqual((held["posted"], held["waiting"]), (False, False))
+        self.assertIn("SAP's gateway answered 504 to the ORDRSP, so SAP may have it",
+                      held["problems"][0])
+        self.assertEqual((self.bridge.pending, len(self.bridge.held)), ([], 1))
 
     def test_two_855s_for_one_order_leave_both_results(self):
         """#100: the second overwrote the first in the results."""

@@ -168,6 +168,15 @@ says so where it does.
   later run held it as in payment with that run, so nothing paid it. The
   invoice is now read back: a claim SAP holds is this run's, and it is paid.
   One that cannot be read back is skipped, saying SAP may hold it.
+- **An ORDRSP SAP did not answer is held, not sent twice** ([#98]). With a
+  time limit on every request, an ORDRSP that ran out of time raised out of
+  `Bridge.receive`, which stopped the run, and the next run sent it again,
+  so SAP had the order confirmed twice when it had taken the first. It is
+  now held for a person, saying SAP may have it, and the run goes on. So is
+  one a gateway answered for with `502` or `504` (`net.may_be_done`), which
+  says nothing of what SAP did. One that never reached SAP, because the
+  connection was refused or the CSRF token could not be fetched
+  (`net.never_sent`), waits for the next run instead, as after a `5xx`.
 
 ## [0.8.0] - 2026-12-14
 
