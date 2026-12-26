@@ -6,6 +6,7 @@
 mocks that are already running.
 """
 import datetime
+import io
 import json
 import os
 import re
@@ -1116,6 +1117,48 @@ class WhenSapCannotBeAsked(unittest.TestCase):
             [blocked] = self.check.run()
         self.assertEqual(blocked["status"], "blocked")
         self.assertIn("is already in SAP", blocked["problems"][0])
+        self.assertEqual(len(self.posted_ones()), 1)
+
+    def gateway_answers_once(self, status, deliver):
+        """A gateway answers `status` for one invoice IDoc: after SAP took
+        it, with `deliver`."""
+        real, state = self.sap.request, {"done": False}
+
+        def request(verb, path, body=None, content_type="application/json"):
+            if verb == "POST" and "/sap/bc/idoc" in path and not state["done"]:
+                state["done"] = True
+                if deliver:
+                    real(verb, path, body, content_type)
+                raise urllib.error.HTTPError(path, status, "Gateway", {}, io.BytesIO(b""))
+            return real(verb, path, body, content_type)
+        return unittest.mock.patch.object(self.sap, "request", request)
+
+    def test_a_gateway_that_gave_up_is_no_answer_to_the_idoc(self):
+        """#98: a 502 or 504 was taken as SAP holding nothing, and a second
+        copy of an invoice SAP had posted was sent."""
+        for status in (502, 504):
+            for durable, said in ((False, "may hold it already; it was not sent again"),
+                                  (True, "is already in SAP")):
+                with self.subTest(status=status, durable=durable):
+                    self.setUp()
+                    if durable:
+                        self.check = DurableInvoiceCheck(self.sap, EDI, our_id="ACME")
+                    with self.gateway_answers_once(status, deliver=True):
+                        [waiting] = self.check.run()
+                        self.assertEqual(waiting["status"], "waiting")
+                        self.assertIn("SAP's gateway answered %d to the invoice IDoc, so "
+                                      "SAP may have it" % status, waiting["problems"][0])
+                        [blocked] = self.check.run()
+                    self.assertEqual(blocked["status"], "blocked")
+                    self.assertIn(said, blocked["problems"][0])
+                    self.assertEqual(len(self.posted_ones()), 1, "one, not two")
+
+    def test_a_check_that_asks_sap_sends_it_again_after_a_gateway_when_sap_had_none(self):
+        self.check = DurableInvoiceCheck(self.sap, EDI, our_id="ACME")
+        with self.gateway_answers_once(504, deliver=False):
+            self.assertEqual(self.check.run()[0]["status"], "waiting")
+            [posted] = self.check.run()
+        self.assertEqual(posted["status"], "posted")
         self.assertEqual(len(self.posted_ones()), 1)
 
     def test_a_check_that_asks_sap_sends_it_again_when_it_never_arrived(self):

@@ -179,6 +179,12 @@ says so where it does.
   says nothing of what SAP did. One that never reached SAP, because the
   connection was refused or the CSRF token could not be fetched
   (`net.never_sent`), waits for the next run instead, as after a `5xx`.
+- **An invoice IDoc a gateway answered for is not sent twice** ([#98]).
+  `invoice_check` took a `502` or `504` to the invoice IDoc as SAP saying it
+  could not, and sent the same IDoc again next run, so an invoice SAP had
+  posted behind the gateway was posted twice. It is now no answer
+  (`net.may_be_done`): the next run asks SAP before it sends anything, as
+  after a timeout.
 
 ## [0.8.0] - 2026-12-14
 

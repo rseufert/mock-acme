@@ -768,6 +768,12 @@ class InvoiceCheck:
             receipt = self.sap.request("POST", "/sap/bc/idoc",
                                        invoic_idoc(invoice, po), "application/xml")
         except urllib.error.HTTPError as error:
+            if net.may_be_done(error):
+                # A gateway answered in SAP's place, which says nothing of what
+                # SAP did: as no answer, SAP may have it (#98). Sent again as
+                # one SAP holds nothing of, it was posted twice.
+                return waiting("SAP's gateway answered %d to the invoice IDoc, so SAP "
+                               "may have it" % error.code, error), True
             if net.try_again(error):
                 # SAP answered that it could not, or would not for us just now,
                 # so it holds nothing and the same IDoc can be sent again.
