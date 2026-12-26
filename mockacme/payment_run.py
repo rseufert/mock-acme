@@ -543,10 +543,14 @@ class PaymentRun:
         ours = (run.identification, run.run_on.isoformat())
         sets: Dict[Tuple[str, str, str], List[Item]] = {}
         for item in run.items:
-            if item.status == "selected" and item.run_id and (item.run_id, item.run_date) != ours:
+            # Whatever this run makes of it: a document of the set that this
+            # run cannot pay keeps the claim for good, released with the rest
+            # or by nothing, since the refusal is not under its reference.
+            if item.run_id and item.invoice:
                 sets.setdefault((item.run_id, item.run_date, item.supplier), []).append(item)
         for (run_id, run_date, supplier), members in sets.items():
-            if not any(m.credit for m in members):
+            own = (run_id, run_date) == ours
+            if not own and not any(m.credit for m in members):
                 continue    # payments of one invoice each: `hold_back` reads those
             for carrier in members:
                 if carrier.credit:
@@ -560,6 +564,19 @@ class PaymentRun:
                                netted=[m for m in members if m is not carrier])
                 self.release(run, payment)
                 carrier.run_id, carrier.run_date = payment.run_id, payment.run_date
+                if own:
+                    # This run's own file was refused, and the run is started
+                    # again. Sent again under the same MsgId, a bank that does
+                    # not refuse a copy would pay what is left of the set
+                    # without its credit memos, or a set formed afresh from
+                    # what the refused one released. The next run pays them.
+                    for member in run.items:
+                        if member.supplier == supplier and member.status == "selected":
+                            member.status, member.reason = "skipped", (
+                                "the bank refused this run's payment of %s (%s: %s), so "
+                                "it is not sent again under the same file; the next run "
+                                "pays it" % (carrier.reference, code, words))
+                    break
                 if not carrier.run_id:
                     run.problems.append(
                         "the bank refused %s from payment run %s of %s after it had "
@@ -933,15 +950,37 @@ class PaymentRun:
                     continue    # this run's own from last time
                 said = self.write_claim(member, run.identification,
                                         to_sap_date(run.run_on))
-                if said:
+                if said and not (item.netted and isinstance(said, Unknown)):
                     item.status = "skipped"
                     item.reason = "not claimed in SAP, so not sent: %s" % said
                     run.problems.append("%s was not paid: %s" % (item.reference, said))
                     if item.netted:
-                        self.release(run, item, register=False)
+                        self.unclaim(run, item)
                     break
                 member.run_id = run.identification
                 member.run_date = run.run_on.isoformat()
+                if said:
+                    # SAP may hold it, so it is taken to: taken off below, or
+                    # left for a run started again to read as part of the set.
+                    item.status = "skipped"
+                    item.reason = "not claimed in SAP, so not sent: %s" % said
+                    run.problems.append("%s was not paid: %s" % (item.reference, said))
+                    self.unclaim(run, item)
+                    break
+
+    def unclaim(self, run: Run, item: Item) -> None:
+        """Take off what a set that was never sent claimed (#104): every
+        invoice first, then the credit memos, stopping at the first SAP does
+        not take. Nothing went, so nothing has to be found by the carrier's
+        reference, and what is left always has its credit memos: a run
+        started again pays no more than that part nets to, or forms the set
+        afresh."""
+        for member in ([m for m in item.members() if not m.credit]
+                       + [m for m in item.members() if m.credit]):
+            if member.run_id:
+                self.let_go(run, member)
+                if member.run_id:
+                    return
 
     def release(self, run: Run, item: Item, register: bool = True) -> None:
         """A payment that moved no money: every document it settles is owed
@@ -998,8 +1037,8 @@ class PaymentRun:
                                % (number, year),
                     "$select": "PaymentRunID,PaymentRunDate"})
             except (urllib.error.URLError, OSError):
-                return ("%s; nor could it be read back, so SAP may hold it with payment "
-                        "run %r" % (said, identification or item.run_id))
+                return Unknown("%s; nor could it be read back, so SAP may hold it with "
+                               "payment run %r" % (said, identification or item.run_id))
             if rows and self.holds(rows[0], identification, date):
                 return ""       # SAP did it, and did not say so
             return said
@@ -2191,6 +2230,10 @@ def balance(statement, code: str) -> Decimal:
         if tag(element) == "Bal" and child_text(element, "Tp", "CdOrPrtry", "Cd") == code:
             return signed(child_text(element, "Amt"), child_text(element, "CdtDbtInd"))
     return Decimal("0")
+
+
+class Unknown(str):
+    """What went wrong writing a claim, when whether SAP did it is not known."""
 
 
 class NotPosted(Exception):

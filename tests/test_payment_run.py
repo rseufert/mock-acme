@@ -2159,6 +2159,62 @@ class ANettedPayment(StatementCase):
                                  third.problems)
                 self.assertEqual(self.by_reference(third)["GLX-1"].amount, "1400.00")
 
+    def test_a_claim_sap_may_hold_is_taken_off_with_the_set(self):
+        """Review of #117: SAP took GLX-1's claim and could not be asked, and
+        the credit memo's came off. R1 started again paid 1,200.00 of 900.00."""
+        for taken_off in (True, False):
+            with self.subTest(taken_off=taken_off):
+                self.setUp()
+                self.sap.invoice(GLOBEX, "GLX-1", "1200.00")
+                self.sap.credit_memo(GLOBEX, "GLX-CM", "300.00")
+                self.advance(self.monday)
+                real = self.payments.write_claim
+
+                def write_claim(item, identification, date):
+                    said = real(item, identification, date)
+                    if item.reference == "GLX-1" and (identification or not taken_off):
+                        return payment_run_module.Unknown(
+                            "SAP did not answer; nor could it be read back")
+                    return said
+                with unittest.mock.patch.object(self.payments, "write_claim", write_claim):
+                    first = self.payments.run(self.monday, "R1")
+                self.assertEqual(first.paying(), [])
+                self.assertEqual(self.claim("GLX-CM")[0], "" if taken_off else "R1")
+                again = self.another().run(self.monday, "R1")
+                self.assertEqual(self.paid(), {"GLX-1": 90000}, again.problems)
+
+    def test_a_document_of_a_refused_set_the_next_run_cannot_pay_is_freed_too(self):
+        """Review of #117: GLX-2 kept R1's claim for good once the rest went."""
+        self.refused_after_acceptance()
+        real = self.payments.complete
+
+        def complete(item, row):
+            real(item, row)
+            if item.reference == "GLX-2":
+                item.status, item.reason = "skipped", "no IBAN for account 0001 of x"
+        day = self.monday + datetime.timedelta(days=1)
+        with unittest.mock.patch.object(self.payments, "complete", complete):
+            second = self.payments.run(day, "R2")
+        self.assertEqual(self.claim("GLX-2"), ("", ""), second.problems)
+        self.assertEqual(self.by_reference(second)["GLX-2"].reason, "no IBAN for account 0001 of x")
+        third = self.another().run(day, "R3")
+        self.assertEqual(self.by_reference(third)["GLX-2"].status, "accepted")
+
+    def test_a_run_started_again_after_its_file_was_refused_sends_nothing(self):
+        """Review of #117: stopped while taking the refused set's claims off,
+        with the carrier left, R1 started again sent GLX-1 whole, 1,200.00."""
+        run = self.refused_after_acceptance()
+        before = control(BANK, "GET", "/_mock/payments")
+        with self.stops_after(2, taking_off=True), self.assertRaises(Crash):
+            self.payments.reconcile(run)
+        self.assertEqual(self.claim("GLX-1")[0], "R1")
+        again = self.another().run(self.today, "R1")
+        self.assertEqual(control(BANK, "GET", "/_mock/payments"), before)
+        self.assertIn("not sent again", self.by_reference(again)["GLX-1"].reason)
+        self.assertEqual(self.claim("GLX-1"), ("", ""))
+        later = self.another().run(self.monday + datetime.timedelta(days=1), "R2")
+        self.assertEqual(self.by_reference(later)["GLX-1"].amount, "1400.00")
+
     def test_a_payment_run_that_did_not_send_it_reconciles_it(self):
         self.three()
         self.pay_on_monday()
