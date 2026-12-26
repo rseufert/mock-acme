@@ -276,6 +276,26 @@ class TestADocumentNotReadAtFirst(EInvoiceCase):
         self.assertEqual(results["GLX-9002"]["status"], "posted")
         self.assertEqual(self.invoices.run(), [], "and it is not read again")
 
+    def test_one_with_no_number_is_blocked_and_nothing_is_said_of_it(self):
+        po, other = self.purchase(), self.purchase()
+        self.supplier_invoices("GLX-9001", po)
+        self.supplier_invoices("GLX-9002", other)
+        real = self.invoices.ask
+        blank = ubl_invoice("", po, [("00010", "1", "1")])
+
+        def ask(method, path, body=None):
+            if path == "/_mock/sent/1/document":
+                return blank
+            return real(method, path, body)
+        with unittest.mock.patch.object(self.invoices, "ask", ask):
+            results = {r["invoice"]: r for r in self.invoices.run()}
+            self.assertEqual(self.invoices.run(), [], "and it is not read again")
+        self.assertEqual(results["GLX-9001"]["status"], "blocked")
+        self.assertIn("no invoice number", results["GLX-9001"]["problems"][0])
+        self.assertEqual(results["GLX-9002"]["status"], "posted")
+        self.assertNotIn("", self.invoices.known)
+        self.assertEqual(self.at_the_supplier("1")[1], [], "the supplier was told nothing")
+
 
 class TestWhatIsNotAccepted(EInvoiceCase):
     def refused(self, number="GLX-9001"):
@@ -719,7 +739,9 @@ class TestReadingAndWriting(EInvoiceCase):
 
     def test_what_is_not_an_invoice_is_refused(self):
         for document in (b"hello", b"<a/>", ubl_invoice("C", "1", [("1", "1", "1")],
-                                                         kind="CreditNote")):
+                                                         kind="CreditNote"),
+                         ubl_invoice("", "1", [("1", "1", "1")]),
+                         ubl_invoice("  ", "1", [("1", "1", "1")])):
             with self.assertRaises(e_invoice.NotAnInvoice):
                 read_ubl(document)
 
