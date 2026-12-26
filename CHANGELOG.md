@@ -166,8 +166,10 @@ says so where it does.
   ([#98]). A run writes its key on each invoice before paying it. When SAP
   wrote it and the answer was lost, the run skipped the invoice, and every
   later run held it as in payment with that run, so nothing paid it. The
-  invoice is now read back: a claim SAP holds is this run's, and it is paid.
-  One that cannot be read back is skipped, saying SAP may hold it.
+  invoice is now read back, after no answer or a gateway's `502` or `504`:
+  a claim SAP holds with this run's identification and date is this run's,
+  and it is paid. One that cannot be read back is skipped, saying SAP may
+  hold it.
 - **An ORDRSP SAP did not answer is held, not sent twice** ([#98]). With a
   time limit on every request, an ORDRSP that ran out of time raised out of
   `Bridge.receive`, which stopped the run, and the next run sent it again,
