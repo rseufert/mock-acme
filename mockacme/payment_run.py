@@ -724,7 +724,13 @@ class PaymentRun:
             item.run_id = item.run_date = ""
 
     def write_claim(self, item: Item, identification: str, date: Optional[str]) -> str:
-        """Write a run's key on an invoice, or take it off. "" or what went wrong."""
+        """Write a run's key on an invoice, or take it off. "" or what went wrong.
+
+        A write SAP did not answer may have been done. It is read back: a
+        claim SAP took and did not say so left the invoice skipped by this
+        run and held by every later one as in payment with it, so no run paid
+        it (#98). What SAP holds is what counts.
+        """
         number, year = item.invoice.split("/")
         try:
             self.session.write(
@@ -735,8 +741,19 @@ class PaymentRun:
             return "SAP answered %d to the payment run on invoice %s: %s" % (
                 error.code, number, error.read().decode("utf-8", "replace")[:200])
         except (urllib.error.URLError, OSError) as error:
-            return unanswered("SAP", "the payment run was not written on invoice %s"
+            said = unanswered("SAP", "the payment run was not written on invoice %s"
                               % number, error)
+            try:
+                rows = odata(self.sap, INVOICES, **{
+                    "$filter": "SupplierInvoice eq '%s' and FiscalYear eq '%s'"
+                               % (number, year),
+                    "$select": "PaymentRunID"})
+            except (urllib.error.URLError, OSError):
+                return ("%s; nor could it be read back, so SAP may hold it with payment "
+                        "run %r" % (said, identification or item.run_id))
+            if rows and (rows[0].get("PaymentRunID") or "") == identification:
+                return ""       # SAP did it, and did not say so
+            return said
         return ""
 
     def payment_file(self, run: Run, items: List[Item]) -> str:

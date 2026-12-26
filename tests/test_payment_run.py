@@ -1008,6 +1008,74 @@ class ASecondRunBeforeTheStatement(StatementCase):
         self.assertEqual([m["end_to_end_id"] for m in
                           control(BANK, "GET", "/_mock/payments")], ["GLX-4711"])
 
+    def claim_answer_lost(self, done=True, readable=True):
+        """SAP's answer to one claim is lost: after SAP wrote it, with `done`.
+        Without `readable`, SAP cannot be read back either."""
+        real, lost = self.payments.session.write, []
+
+        def write(method, path, body, content_type, accept="application/json"):
+            if method == "PATCH" and not lost:
+                lost.append(path)
+                if done:
+                    real(method, path, body, content_type, accept)
+                raise TimeoutError("timed out")
+            return real(method, path, body, content_type, accept)
+        patches = [unittest.mock.patch.object(self.payments.session, "write", write)]
+        if not readable:
+            import mockacme.payment_run as module
+            reading = module.odata
+
+            def odata(base, path, **query):
+                if path == module.INVOICES and query.get("$select") == "PaymentRunID":
+                    raise urllib.error.URLError("timed out")
+                return reading(base, path, **query)
+            patches.append(unittest.mock.patch.object(module, "odata", odata))
+        return patches
+
+    def run_with(self, patches, run_on, identification):
+        for patch in patches:
+            patch.start()
+        try:
+            return self.payments.run(run_on, identification)
+        finally:
+            for patch in patches:
+                patch.stop()
+
+    def test_a_claim_sap_took_without_answering_is_read_back_and_paid(self):
+        """#98: it was skipped, and every later run held it as in payment."""
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        self.advance(self.monday)
+        run = self.run_with(self.claim_answer_lost(), self.monday, "R1")
+        [item] = run.items
+        self.assertEqual((item.status, item.run_id, run.problems), ("accepted", "R1", []))
+        self.assertEqual(self.claim("GLX-4711")[0], "R1")
+        later = self.another().run(self.monday, "R2")
+        self.assertEqual([i.status for i in later.items], ["skipped"], "in flight with R1")
+        self.assertEqual([m["end_to_end_id"] for m in
+                          control(BANK, "GET", "/_mock/payments")], ["GLX-4711"])
+
+    def test_a_claim_sap_did_not_take_is_not_paid_and_the_next_run_pays_it(self):
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        self.advance(self.monday)
+        run = self.run_with(self.claim_answer_lost(done=False), self.monday, "R1")
+        [item] = run.items
+        self.assertEqual(item.status, "skipped")
+        self.assertIn("SAP did not answer", item.reason)
+        self.assertNotIn("read back", item.reason)
+        self.assertEqual(self.claim("GLX-4711"), ("", ""))
+        later = self.another().run(self.monday, "R2")
+        self.assertEqual([i.status for i in later.items], ["accepted"])
+
+    def test_a_claim_that_cannot_be_read_back_says_sap_may_hold_it(self):
+        self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
+        self.advance(self.monday)
+        run = self.run_with(self.claim_answer_lost(readable=False), self.monday, "R1")
+        [item] = run.items
+        self.assertEqual(item.status, "skipped")
+        self.assertIn("nor could it be read back, so SAP may hold it with payment run 'R1'",
+                      item.reason)
+        self.assertEqual(control(BANK, "GET", "/_mock/payments"), [])
+
     def test_sap_gone_between_the_selection_and_the_claim_sends_nothing(self):
         self.sap.invoice(GLOBEX, "GLX-4711", "1190.00")
         self.advance(self.monday)

@@ -162,6 +162,12 @@ says so where it does.
   with the old reason until somebody cleared it. A message about the file an
   open invoice would be paid in next is now read as about that invoice, and
   the ledger catches up: here, to `paid`.
+- **A payment run's claim SAP took without answering is read back**
+  ([#98]). A run writes its key on each invoice before paying it. When SAP
+  wrote it and the answer was lost, the run skipped the invoice, and every
+  later run held it as in payment with that run, so nothing paid it. The
+  invoice is now read back: a claim SAP holds is this run's, and it is paid.
+  One that cannot be read back is skipped, saying SAP may hold it.
 
 ## [0.8.0] - 2026-12-14
 
@@ -718,5 +724,6 @@ These differ from the last copies the mocks carried.
 [#88]: https://github.com/rseufert/mock-acme/issues/88
 [#89]: https://github.com/rseufert/mock-acme/issues/89
 [#95]: https://github.com/rseufert/mock-acme/issues/95
+[#98]: https://github.com/rseufert/mock-acme/issues/98
 [#100]: https://github.com/rseufert/mock-acme/issues/100
 [#102]: https://github.com/rseufert/mock-acme/issues/102
