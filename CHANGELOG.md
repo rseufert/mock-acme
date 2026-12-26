@@ -134,6 +134,12 @@ says so where it does.
   on the next one does not send it twice. A state file that is not as
   written, or from a later version, raises `BadState` naming it. Every
   result now has `posted` and `problems`.
+- **An e-invoice with no number is blocked, and nothing is said of it**
+  ([#102]). A UBL `Invoice` with an empty `cbc:ID` was acknowledged, and the
+  supplier's side refused that with `422`, so `EInvoices.run` raised on two
+  runs, and then the invoice was gone with no result. `read_ubl` now raises
+  `NotAnInvoice` for it, so it is `blocked`, saying it has no number, and
+  the supplier is told nothing about it.
 
 ## [0.8.0] - 2026-12-14
 
@@ -689,3 +695,4 @@ These differ from the last copies the mocks carried.
 [#88]: https://github.com/rseufert/mock-acme/issues/88
 [#89]: https://github.com/rseufert/mock-acme/issues/89
 [#95]: https://github.com/rseufert/mock-acme/issues/95
+[#102]: https://github.com/rseufert/mock-acme/issues/102
