@@ -2215,6 +2215,47 @@ class ANettedPayment(StatementCase):
         later = self.another().run(self.monday + datetime.timedelta(days=1), "R2")
         self.assertEqual(self.by_reference(later)["GLX-1"].amount, "1400.00")
 
+    def test_a_refusal_in_a_run_started_again_frees_only_the_payment_it_names(self):
+        """Review of #117: GLX-1 refused and GLX-2 accepted, both still claimed
+        by R1. Started again, R1 released GLX-2 with GLX-1, and R2 paid it a
+        second time."""
+        for beside in (False, True):
+            with self.subTest(netted_supplier_beside=beside):
+                self.setUp()
+                self.sap.invoice(GLOBEX, "GLX-1", "1200.00")
+                self.sap.invoice(GLOBEX, "GLX-2", "500.00")
+                if beside:
+                    self.sap.invoice(UMBRELLA, "UMB-1", "238.00")
+                    self.sap.credit_memo(UMBRELLA, "UMB-CM", "38.00")
+                control(BANK, "PATCH", "/_mock/accounts/ACME",
+                        {"behaviour": "insufficient-funds", "balance": 80000})
+                self.advance(self.monday)
+                real = self.payments.write_claim
+
+                def write_claim(item, identification, date):
+                    if not identification:
+                        return "SAP answered 503 to the payment run on invoice x"
+                    return real(item, identification, date)
+                with unittest.mock.patch.object(self.payments, "write_claim", write_claim):
+                    first = self.payments.run(self.monday, "R1")
+                self.assertEqual({i.reference: i.status for i in first.items if i.supplier == GLOBEX},
+                                 {"GLX-1": "rejected", "GLX-2": "accepted"})
+                self.assertEqual(self.claim("GLX-1")[0], "R1")
+                control(BANK, "PATCH", "/_mock/accounts/ACME",
+                        {"behaviour": "accept", "balance": 12500000})
+                again = self.another().run(self.monday, "R1")
+                items = self.by_reference(again)
+                self.assertIn("not sent again", items["GLX-1"].reason)
+                self.assertNotEqual(items["GLX-2"].status, "skipped", items["GLX-2"].reason)
+                self.assertEqual((self.claim("GLX-1")[0], self.claim("GLX-2")[0]), ("", "R1"))
+                later = self.another().run(self.monday, "R2")
+                self.assertEqual(self.by_reference(later)["GLX-1"].status, "accepted")
+                accepted = [p["end_to_end_id"] for p in control(BANK, "GET", "/_mock/payments")
+                            if p["status"] == "accepted"]
+                self.assertEqual(sorted(accepted),
+                                 ["GLX-1", "GLX-2"] + (["UMB-1"] if beside else []),
+                                 "each paid once")
+
     def test_a_payment_run_that_did_not_send_it_reconciles_it(self):
         self.three()
         self.pay_on_monday()

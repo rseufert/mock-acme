@@ -534,24 +534,40 @@ class PaymentRun:
                                % (held["msg_id"], held["run_on"]))
 
     def refused_sets(self, run: Run, late: Dict) -> None:
-        """A netted payment another run sent, that the bank refused after it
-        accepted it (#104). The refusal names the payment by one reference,
-        the carrier's, and every document it would have settled holds that
-        run's claim. So the documents one run claimed for one supplier, with a
-        credit memo among them, are looked up together, and a refusal of any
-        releases them all, carrier last, as `PaymentRun.release` would."""
+        """Claims a refused payment left behind, released before selection.
+
+        **A netted payment another run sent** (#104). The refusal names the
+        payment by one reference, the carrier's, and every document it would
+        have settled holds that run's claim. So the documents one run claimed
+        for one supplier, with a credit memo among them, are looked up
+        together, and a refusal of any releases them all, carrier last, as
+        `PaymentRun.release` would. Every document carrying the claim counts,
+        whatever this run makes of it: one this run cannot pay would keep the
+        claim for good, since the refusal is not under its reference.
+
+        **This run's own payment, when the run is started again.** A refusal
+        releases the documents of the payment it names and no others: the
+        set, where a credit memo is among what this run claimed for the
+        supplier, or else that one invoice, each of which was its own payment.
+        A payment the bank still has keeps its claim and its status. What was
+        released is not sent again under this run's file, and nor is anything
+        of that supplier's this run did not claim: sent under the same MsgId,
+        a bank that does not refuse a copy would pay what was left of a set
+        without its credit memos, or a set formed afresh. The next run pays
+        them.
+        """
         ours = (run.identification, run.run_on.isoformat())
         sets: Dict[Tuple[str, str, str], List[Item]] = {}
         for item in run.items:
-            # Whatever this run makes of it: a document of the set that this
-            # run cannot pay keeps the claim for good, released with the rest
-            # or by nothing, since the refusal is not under its reference.
             if item.run_id and item.invoice:
                 sets.setdefault((item.run_id, item.run_date, item.supplier), []).append(item)
         for (run_id, run_date, supplier), members in sets.items():
             own = (run_id, run_date) == ours
-            if not own and not any(m.credit for m in members):
-                continue    # payments of one invoice each: `hold_back` reads those
+            netted = any(m.credit for m in members)
+            if not netted:
+                if own:
+                    self.refused_own_payments(run, supplier, members, late)
+                continue    # another run's payments of one invoice: `hold_back` reads those
             for carrier in members:
                 if carrier.credit:
                     continue
@@ -565,25 +581,41 @@ class PaymentRun:
                 self.release(run, payment)
                 carrier.run_id, carrier.run_date = payment.run_id, payment.run_date
                 if own:
-                    # This run's own file was refused, and the run is started
-                    # again. Sent again under the same MsgId, a bank that does
-                    # not refuse a copy would pay what is left of the set
-                    # without its credit memos, or a set formed afresh from
-                    # what the refused one released. The next run pays them.
-                    for member in run.items:
-                        if member.supplier == supplier and member.status == "selected":
-                            member.status, member.reason = "skipped", (
-                                "the bank refused this run's payment of %s (%s: %s), so "
-                                "it is not sent again under the same file; the next run "
-                                "pays it" % (carrier.reference, code, words))
-                    break
-                if not carrier.run_id:
+                    self.not_again(run, supplier, members, carrier.reference, code, words)
+                elif not carrier.run_id:
                     run.problems.append(
                         "the bank refused %s from payment run %s of %s after it had "
                         "accepted it (%s: %s), so that run's claims on the %d documents "
                         "it netted were taken off and this run pays them"
                         % (carrier.reference, run_id, run_date, code, words, len(members)))
                 break
+
+    def refused_own_payments(self, run: Run, supplier: str, members: List[Item],
+                             late: Dict) -> None:
+        """This run's payments of one invoice each, started again: each refusal
+        releases its own invoice only. A lone carrier whose set was half
+        released is one of these, and releasing it alone is right for it too."""
+        for item in members:
+            code, words = self.refused_later(item, late)
+            if not code:
+                continue
+            self.release(run, item)
+            self.not_again(run, supplier, [item], item.reference, code, words)
+
+    @staticmethod
+    def not_again(run: Run, supplier: str, released: List[Item], reference: str,
+                  code: str, words: str) -> None:
+        """What a refusal of this run's own payment released, and what this run
+        did not claim for that supplier, is not sent under this run's file."""
+        ours = (run.identification, run.run_on.isoformat())
+        for item in run.items:
+            if item.supplier != supplier or item.status != "selected":
+                continue
+            if item in released or (item.run_id, item.run_date) != ours:
+                item.status, item.reason = "skipped", (
+                    "the bank refused this run's payment of %s (%s: %s), so it is not "
+                    "sent again under the same file; the next run pays it"
+                    % (reference, code, words))
 
     def nacha_refusal(self, identification: str) -> str:
         """Why this run cannot be a NACHA file from this company, or "".
