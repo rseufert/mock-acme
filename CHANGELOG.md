@@ -170,6 +170,15 @@ says so where it does.
   now waits for the next run, as it does after a `5xx`. A response over
   e-invoicing that is refused that way is said again too. A `400` is final, as
   before.
+- **An ORDRSP SAP did not answer is held, not sent twice** ([#98]). With a
+  time limit on every request, an ORDRSP that ran out of time raised out of
+  `Bridge.receive`, which stopped the run, and the next run sent it again,
+  so SAP had the order confirmed twice when it had taken the first. It is
+  now held for a person, saying SAP may have it, and the run goes on. So is
+  one a gateway answered for with `502` or `504` (`net.may_be_done`), which
+  says nothing of what SAP did. One that never reached SAP, because the
+  connection was refused or the CSRF token could not be fetched
+  (`net.never_sent`), waits for the next run instead, as after a `5xx`.
 
 ## [0.8.0] - 2026-12-14
 
@@ -726,6 +735,7 @@ These differ from the last copies the mocks carried.
 [#88]: https://github.com/rseufert/mock-acme/issues/88
 [#89]: https://github.com/rseufert/mock-acme/issues/89
 [#95]: https://github.com/rseufert/mock-acme/issues/95
+[#98]: https://github.com/rseufert/mock-acme/issues/98
 [#100]: https://github.com/rseufert/mock-acme/issues/100
 [#102]: https://github.com/rseufert/mock-acme/issues/102
 [#110]: https://github.com/rseufert/mock-acme/issues/110
