@@ -351,11 +351,28 @@ class PayInvoices:
     def record_for(self, msg_id: str, end_to_end_id: str) -> Optional[Dict]:
         """The ledger record a bank message is about: the invoice number, in
         the file it was sent in. Two suppliers can use the same number, and
-        their invoices go in two files."""
+        their invoices go in two files.
+
+        Or the file the next payment of an open invoice would be sent in: a
+        ledger put back from before that payment was sent knows only the one
+        before it, and its messages were passed over, so an invoice the bank
+        had paid stayed open and held (#87). The record is brought up to
+        that file, as sent, and the message is read as about it.
+        """
         for record in self.ledger.values():
             if record["msg_id"] == msg_id and record["invoice"]["number"] == end_to_end_id:
                 return record
+        for key, record in self.ledger.items():
+            if record["invoice"]["number"] == end_to_end_id and self.sent_since(
+                    key, record, msg_id):
+                record.update(status="submitted", msg_id=msg_id, problem="")
+                return record
         return None
+
+    def sent_since(self, key: str, record: Dict, msg_id: str) -> bool:
+        """Whether `msg_id` is the file this open invoice is paid in next:
+        one sent after the ledger was saved."""
+        return record["status"] == "open" and msg_id == self.message_id(key, record)
 
     def reconcile(self) -> None:
         """Read everything the bank has sent, status reports before statements.
@@ -463,8 +480,8 @@ class PayInvoices:
             # A group RJCT *with* transaction statuses is different - every
             # payment was rejected, each for its own reason - and is read
             # below, payment by payment.
-            for record in self.ledger.values():
-                if record["msg_id"] == msg_id:
+            for key, record in self.ledger.items():
+                if record["msg_id"] == msg_id or self.sent_since(key, record, msg_id):
                     tell(msg_id, record["invoice"]["number"], FILE_REJECTED,
                          "the bank rejected the whole file: %s"
                          % (group_reason or "no reason given"))

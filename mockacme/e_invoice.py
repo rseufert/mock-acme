@@ -152,6 +152,9 @@ def read_ubl(payload: bytes) -> dict:
     And what answering it needs: ``type`` (BT-3), ``profile`` (BT-23) and the
     two parties' electronic addresses and names.
 
+    `NotAnInvoice` if it is not a UBL Invoice, or has no number: nothing can
+    be said to the supplier about an invoice that cannot be named.
+
     ``unreadable`` is what keeps the match from being run, each in words: a
     line that names no order line, or names one twice, or a price that is for
     more than one unit. Nothing is guessed around any of them.
@@ -162,6 +165,10 @@ def read_ubl(payload: bytes) -> dict:
         raise NotAnInvoice("not XML: %s" % error)
     if root.tag != INVOICE:
         raise NotAnInvoice("a %s, not a UBL Invoice" % root.tag.rpartition("}")[2])
+    # The supplier's side finds an invoice by its number (BT-1): one with
+    # none cannot be acknowledged or answered, nor told from another (#102).
+    if not _text(root, "cbc:ID"):
+        raise NotAnInvoice("it has no invoice number (BT-1)")
     unreadable: List[str] = []
     issued, due = _text(root, "cbc:IssueDate"), _text(root, "cbc:DueDate")
     try:

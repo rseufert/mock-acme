@@ -134,6 +134,34 @@ says so where it does.
   on the next one does not send it twice. A state file that is not as
   written, or from a later version, raises `BadState` naming it. Every
   result now has `posted` and `problems`.
+- **An e-invoice with no number is blocked, and nothing is said of it**
+  ([#102]). A UBL `Invoice` with an empty `cbc:ID` was acknowledged, and the
+  supplier's side refused that with `422`, so `EInvoices.run` raised on two
+  runs, and then the invoice was gone with no result. `read_ubl` now raises
+  `NotAnInvoice` for it, so it is `blocked`, saying it has no number, and
+  the supplier is told nothing about it.
+- **The PO bridge holds an ORDRSP SAP refuses, and reports one that waits**
+  ([#100]). Any HTTP error from SAP left the 855 in `pending` with nothing
+  in the results, so a refusal that would never change, such as a `400` for
+  the IDoc, was sent on every run for ever. A `4xx` about the document is
+  now held for a person, as status `51` is, with what SAP said. A `5xx`, or
+  a `401`, `403`, `408` or `429`, which say nothing about the document
+  (`net.try_again`), is still kept and sent next run, but now has a result:
+  `posted` false, `waiting` true, and SAP's answer in `problems`.
+  **`receive` no longer returns `{}` while SAP is down**, and every result
+  has `waiting`. Two 855s for one order in one run left one result, and what
+  the first came to was lost: the result is now the later one's, with the
+  first in its `earlier`. And a later 855 for an order waits while an
+  earlier one waits, so SAP takes them in the order the supplier sent them:
+  the earlier one, sent again after the later had posted, left SAP on the
+  supplier's older word.
+- **A ledger put back from before a payment finds that payment** ([#87]).
+  `pay_invoices` matched the bank's messages to the `MsgId` the ledger knew.
+  A ledger saved after a refusal, and put back after the invoice was paid
+  again, knew only the refused file, so the invoice stayed `open` and held
+  with the old reason until somebody cleared it. A message about the file an
+  open invoice would be paid in next is now read as about that invoice, and
+  the ledger catches up: here, to `paid`.
 - **An SAP that refuses our login no longer loses the invoice being posted**
   ([#110]). `invoice_check` took every `4xx` as a final no. After a password
   changed, each invoice that arrived was "not posted", or "blocked" if it was
@@ -694,7 +722,10 @@ These differ from the last copies the mocks carried.
 [#80]: https://github.com/rseufert/mock-acme/issues/80
 [#81]: https://github.com/rseufert/mock-acme/issues/81
 [#84]: https://github.com/rseufert/mock-acme/issues/84
+[#87]: https://github.com/rseufert/mock-acme/issues/87
 [#88]: https://github.com/rseufert/mock-acme/issues/88
 [#89]: https://github.com/rseufert/mock-acme/issues/89
 [#95]: https://github.com/rseufert/mock-acme/issues/95
+[#100]: https://github.com/rseufert/mock-acme/issues/100
+[#102]: https://github.com/rseufert/mock-acme/issues/102
 [#110]: https://github.com/rseufert/mock-acme/issues/110
