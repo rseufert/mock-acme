@@ -373,8 +373,8 @@ class EInvoices:
 
         A response the supplier's side refuses is an `HTTPError`, raised to
         the caller: it means the response was wrong, and it is not said again.
-        One it did not take, with a 5xx or no answer at all, is raised too, and
-        said by the next run.
+        One it did not take, with no answer or one that is not about the response
+        (`net.try_again`), is raised too, and said by the next run.
         """
         results = self.collect()
         waiting = [known for known in self.known.values() if known["waiting"]]
@@ -459,13 +459,14 @@ class EInvoices:
 
     def say_owed(self, number: str) -> None:
         """Say what an invoice's supplier is still to be told. Kept to be said
-        on the next run when their side did not take it: no answer, or a 5xx."""
+        on the next run when their side did not take it: no answer, a 5xx, or a
+        refusal that is not about what was said (`net.try_again`)."""
         known = self.known[number]
         code, problems = known["owed"]
         try:
             self.say(number, code, problems)
         except urllib.error.HTTPError as error:
-            if error.code < 500:
+            if not net.try_again(error):
                 known["owed"] = None
             raise
         known["owed"] = None

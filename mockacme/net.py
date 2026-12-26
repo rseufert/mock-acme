@@ -1,5 +1,6 @@
-"""What every request to another system shares: a time limit, and knowing
-an expired CSRF token when SAP says so.
+"""What every request to another system shares: a time limit, knowing an
+expired CSRF token when SAP says so, and knowing a refusal of the document
+from one that says nothing about it.
 
 Python waits for an answer for ever unless told otherwise, so a system that
 took the connection and said nothing stopped the program for good (#81).
@@ -22,3 +23,16 @@ def token_expired(error: urllib.error.HTTPError) -> bool:
     again, once (#80); any other 403 is a refusal."""
     return (error.code == 403
             and (error.headers.get("x-csrf-token") or "").strip().lower() == "required")
+
+
+# Refusals that are about who asked, or when, and not about what was sent: a
+# login that is wrong or not allowed, a request that took too long, too many.
+NOT_ABOUT_THE_DOCUMENT = (401, 403, 408, 429)
+
+
+def try_again(error: urllib.error.HTTPError) -> bool:
+    """Whether the same request may be answered another way later (#110): the
+    system said it could not (a 5xx), or refused for a reason that has nothing
+    to do with the document. A document given up for a login that was refused
+    is lost, though nothing is wrong with it. Any other 4xx is an answer."""
+    return error.code >= 500 or error.code in NOT_ABOUT_THE_DOCUMENT

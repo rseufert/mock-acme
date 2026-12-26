@@ -78,7 +78,7 @@ says so where it does.
   sends the request once more. It was taken as a final refusal: an invoice
   IDoc was "not posted" and the invoice lost, a goods receipt was never
   posted, and a payment run did not pay the invoice. Any other `403` is still
-  a refusal.
+  a refusal, and is not sent again at once.
 - **Every request has a time limit** ([#81]): `mockacme.net.TIMEOUT`, 60
   seconds to connect and for each read. A system that took the connection and
   said nothing stopped the program for good. `bank_messages.call` now gives
@@ -134,6 +134,14 @@ says so where it does.
   on the next one does not send it twice. A state file that is not as
   written, or from a later version, raises `BadState` naming it. Every
   result now has `posted` and `problems`.
+- **An SAP that refuses our login no longer loses the invoice being posted**
+  ([#110]). `invoice_check` took every `4xx` as a final no. After a password
+  changed, each invoice that arrived was "not posted", or "blocked" if it was
+  the order that could not be read, and dropped, and a shipment was never
+  received. `401`, `403`, `408` and `429` say nothing about the document, so it
+  now waits for the next run, as it does after a `5xx`. A response over
+  e-invoicing that is refused that way is said again too. A `400` is final, as
+  before.
 
 ## [0.8.0] - 2026-12-14
 
@@ -689,3 +697,4 @@ These differ from the last copies the mocks carried.
 [#88]: https://github.com/rseufert/mock-acme/issues/88
 [#89]: https://github.com/rseufert/mock-acme/issues/89
 [#95]: https://github.com/rseufert/mock-acme/issues/95
+[#110]: https://github.com/rseufert/mock-acme/issues/110
