@@ -141,6 +141,31 @@ class BadState(ValueError):
     """A bridge's state file that cannot be what this wrote."""
 
 
+def report(results, po_number, result):
+    """Put an order's result in `results`. One already there, from an 855
+    for the same order earlier in the run, goes in this one's `earlier`
+    rather than being lost (#100)."""
+    before = results.get(po_number)
+    if before is not None:
+        result["earlier"] = before.pop("earlier", []) + [before]
+    results[po_number] = result
+
+
+def _said(error):
+    """What SAP said with an HTTP error, short, for a person to read."""
+    try:
+        text = error.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        text = ""
+    finally:
+        error.close()
+    try:
+        text = json.loads(text)["error"]["message"]["value"]
+    except (ValueError, KeyError, TypeError):
+        pass
+    return " ".join(str(text).split())[:300] or error.reason
+
+
 def read_state(path):
     """(control, pending, held) from a bridge's state file, or `BadState`
     naming the file. One that is damaged, or from a later version, is not
@@ -227,9 +252,14 @@ class Bridge:
         afterwards, found nothing to check and no invoice was ever posted (#8).
 
         Returns {po_number: {"lines": ..., "idoc": ..., "posted": ...,
-        "exceptions": [...], "problems": [...]}}. `exceptions` are the items
-        not confirmed as ordered. An order SAP was not given or did not post
-        has `posted` false and `problems` saying why, and is put in `held`:
+        "waiting": ..., "exceptions": [...], "problems": [...]}}. `exceptions`
+        are the items not confirmed as ordered. An order SAP was not given or
+        did not post has `posted` false and `problems` saying why. If SAP
+        answered with a 5xx, or refused the login or the timing and not the
+        document (`net.try_again`), it is `waiting`: kept in `pending`, and
+        sent again next run, and so is any later 855 for the same order, so
+        that SAP takes them in the order the supplier sent them. Otherwise it
+        is put in `held`:
 
         - a line status this does not know, as `IP` for a price the supplier
           changed. It stopped every confirmation, this one and every later
@@ -237,12 +267,19 @@ class Bridge:
         - an ORDRSP SAP filed in any status but 53. It was reported as
           confirmed (#77). It is not sent again: SAP has it, and posting it
           is done there once what stopped it is put right.
+        - an ORDRSP SAP refused with any other 4xx, such as a 400 for the IDoc.
+          It was sent again on every run, for ever, and nothing said so (#100).
+
+        Two 855s for one order in one run are both sent to SAP, in the order
+        they came. The result is the later one's, and what each before it
+        came to is in its `earlier`, a list of results like it (#100).
         """
         self.pending += [doc for doc in self._edi(
             "GET", "/_mock/mailbox?partner=%s&kind=response" % self.our_id)
             if doc["code"] == "855"]
         self.save()             # collecting took them out of the mailbox
         results = {}
+        waiting = set()     # orders with an 855 SAP has not taken yet
         for doc in list(self.pending):
             # An 855 leaves `pending`, and the file, the moment SAP has it or
             # it is held, so a failure on a later one, or a crash, does not
@@ -253,29 +290,56 @@ class Bridge:
                           if status != "confirmed"]
             unknown = ["item %s is %s, a line status this does not tell SAP" % (item, status)
                        for item, (status, _) in sorted(lines.items()) if status not in ACTION]
+            if po_number in waiting:
+                # The supplier's later word on an order goes after its
+                # earlier one. Sent before it, SAP would take 5, then 9, then
+                # the waiting 5 again, and end on the old quantity (#100).
+                report(results, po_number, {
+                    "lines": lines, "idoc": None, "posted": False, "waiting": True,
+                    "exceptions": exceptions, "problems": [
+                        "kept for the next run behind an earlier 855 for order %s, "
+                        "which SAP has not taken yet" % po_number]})
+                continue
             if unknown:
                 self.hold(doc, results, lines, None, exceptions, unknown)
                 continue
             try:
                 receipt = self.sap.request("POST", "/sap/bc/idoc",
                                            ordrsp_idoc(po_number, lines), "application/xml")
-            except urllib.error.HTTPError:
-                continue                            # try again next run
+            except urllib.error.HTTPError as error:
+                said = _said(error)
+                if net.try_again(error):
+                    # SAP could not, this time, or refused who asked and not
+                    # what was sent: the 855 stays, and is tried again.
+                    waiting.add(po_number)
+                    report(results, po_number, {
+                        "lines": lines, "idoc": None, "posted": False, "waiting": True,
+                        "exceptions": exceptions, "problems": [
+                            "SAP answered %d to the ORDRSP, so it was kept for the next "
+                            "run: %s" % (error.code, said)]})
+                    continue
+                # SAP said no, and saying it again changes nothing (#100).
+                self.hold(doc, results, lines, None, exceptions, [
+                    "SAP refused the ORDRSP with %d, and it was not sent again: %s"
+                    % (error.code, said)])
+                continue
             if receipt.get("STATUS") != "53":
                 self.hold(doc, results, lines, receipt.get("DOCNUM"), exceptions, [
                     "SAP filed the ORDRSP as IDoc %s in status %s and did not post it: %s"
                     % (receipt.get("DOCNUM"), receipt.get("STATUS"),
                        receipt.get("STATUS_TEXT", ""))])
                 continue
-            results[po_number] = {"lines": lines, "idoc": receipt["DOCNUM"], "posted": True,
-                                  "exceptions": exceptions, "problems": []}
+            report(results, po_number, {"lines": lines, "idoc": receipt["DOCNUM"],
+                                        "posted": True, "waiting": False,
+                                        "exceptions": exceptions, "problems": []})
             self.pending.remove(doc)
             self.save()
         return results
 
     def hold(self, doc, results, lines, idoc, exceptions, problems):
-        results[doc["reference"]] = {"lines": lines, "idoc": idoc, "posted": False,
-                                     "exceptions": exceptions, "problems": problems}
+        report(results, doc["reference"], {"lines": lines, "idoc": idoc, "posted": False,
+                                           "waiting": False, "exceptions": exceptions,
+                                           "problems": problems})
         self.held.append({"document": doc, "problems": problems})
         self.pending.remove(doc)
         self.save()

@@ -144,7 +144,8 @@ class PurchaseOrderToSupplier(unittest.TestCase):
         self.assertTrue(first.send(self.po)["accepted"])
         control(SAP, "POST", "/_mock/faults", {
             "match": "/sap/bc/idoc", "method": "POST", "status": 503, "count": 1})
-        self.assertEqual(first.receive(), {})       # collected, and SAP was down
+        # collected, and SAP was down
+        self.assertTrue(first.receive()[self.po]["waiting"])
 
         again = Bridge(self.sap, EDI, our_id="ACME", supplier_id="MOCKEDI", state=state)
         self.assertEqual((again.control, len(again.pending)), (1, 1))
@@ -214,13 +215,83 @@ class PurchaseOrderToSupplier(unittest.TestCase):
             "message": "No dialog work process available", "count": 1})
         self.bridge.send(self.po)
 
-        self.assertEqual(self.bridge.receive(), {})     # SAP was down
+        waiting = self.bridge.receive()[self.po]         # SAP was down
+        self.assertEqual((waiting["posted"], waiting["waiting"]), (False, True))
+        self.assertIn("SAP answered 503", waiting["problems"][0])
+        self.assertIn("No dialog work process available", waiting["problems"][0])
         self.assertEqual(len(self.bridge.pending), 1)   # but we kept the 855
+        self.assertEqual(self.bridge.held, [])
 
         result = self.bridge.receive()                  # next run: SAP is back
-        self.assertIn(self.po, result)
+        self.assertEqual((result[self.po]["posted"], result[self.po]["waiting"]),
+                         (True, False))
         self.assertEqual(self.bridge.pending, [])
         self.assertEqual(len(self.ordrsp_idocs()), 1)
+
+    def test_an_ordrsp_sap_refuses_is_held_and_not_sent_again(self):
+        """#100: a 400 was taken for an outage, and the 855 sent on every run."""
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "status": 400,
+            "message": "Segment E1EDK01 is missing", "count": 1})
+        later = self.another_order()
+        self.bridge.send(self.po)
+        self.bridge.send(later)
+        results = self.bridge.receive()
+        held = results[self.po]
+        self.assertEqual((held["posted"], held["waiting"], held["idoc"]), (False, False, None))
+        self.assertIn("SAP refused the ORDRSP with 400", held["problems"][0])
+        self.assertIn("Segment E1EDK01 is missing", held["problems"][0])
+        self.assertTrue(results[later]["posted"], "and the next order goes on")
+        self.assertEqual(([h["document"]["reference"] for h in self.bridge.held],
+                          self.bridge.pending), ([self.po], []))
+        self.assertEqual(self.bridge.receive(), {}, "held, and not sent again")
+        self.assertEqual(len(self.ordrsp_idocs()), 1)
+
+    def test_a_refused_login_waits_and_is_not_held(self):
+        """Review of #108: a 401 says nothing of the 855, and held it for good."""
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "status": 401,
+            "message": "Logon failed", "count": 1})
+        self.bridge.send(self.po)
+        waiting = self.bridge.receive()[self.po]
+        self.assertEqual((waiting["posted"], waiting["waiting"]), (False, True))
+        self.assertIn("SAP answered 401", waiting["problems"][0])
+        self.assertEqual((len(self.bridge.pending), self.bridge.held), (1, []))
+        self.assertTrue(self.bridge.receive()[self.po]["posted"], "sent again, and taken")
+        self.assertEqual(len(self.ordrsp_idocs()), 1)
+
+    def test_a_later_855_waits_behind_an_earlier_one_for_the_order(self):
+        """Review of #108: the first got a 503, the second posted, and the
+        first was sent after it, so SAP ended on the supplier's older word."""
+        self.bridge.send(self.po)
+        self.supplier_behaves("short-ship")
+        self.bridge.send(self.po)
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "status": 503, "count": 1})
+        result = self.bridge.receive()[self.po]
+        self.assertTrue(result["waiting"])
+        self.assertIn("behind an earlier 855", result["problems"][0])
+        self.assertEqual((len(self.bridge.pending), self.ordrsp_idocs()), (2, []))
+        result = self.bridge.receive()[self.po]
+        self.assertEqual((result["posted"], result["earlier"][0]["posted"]), (True, True))
+        self.assertEqual(result["earlier"][0]["exceptions"], [])
+        self.assertNotEqual(result["exceptions"], [], "the later, short one is last")
+        idocs = sorted(self.ordrsp_idocs(), key=lambda i: i["docnum"])
+        self.assertEqual(len(idocs), 2)
+        self.assertEqual(idocs[-1]["docnum"], result["idoc"])
+
+    def test_two_855s_for_one_order_leave_both_results(self):
+        """#100: the second overwrote the first in the results."""
+        self.bridge.send(self.po)
+        self.supplier_behaves("short-ship")
+        self.bridge.send(self.po)
+        result = self.bridge.receive()[self.po]
+        self.assertEqual(len(self.ordrsp_idocs()), 2, "both are sent to SAP")
+        [first] = result["earlier"]
+        self.assertEqual((first["exceptions"], first["posted"]), ([], True))
+        self.assertNotEqual(result["exceptions"], [])
+        self.assertNotEqual(first["idoc"], result["idoc"])
+        self.assertNotIn("earlier", first)
 
 
 if __name__ == "__main__":
