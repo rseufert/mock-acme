@@ -187,6 +187,15 @@ says so where it does.
   a claim SAP holds with this run's identification and date is this run's,
   and it is paid. One that cannot be read back is skipped, saying SAP may
   hold it.
+- **An invoice IDoc a gateway answered for is not sent twice** ([#98]).
+  `invoice_check` took a `502` or `504` to the invoice IDoc as SAP saying it
+  could not, and sent the same IDoc again next run, so an invoice SAP had
+  posted behind the gateway was posted twice. It is now no answer
+  (`net.may_be_done`): the next run asks SAP before it sends anything, as
+  after a timeout. And one that never reached SAP, because the connection
+  was refused or the CSRF token for it could not be fetched
+  (`net.never_sent`), is sent again: it was blocked next run as one SAP
+  might hold, and never posted.
 
 ## [0.8.0] - 2026-12-14
 

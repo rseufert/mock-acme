@@ -6,6 +6,7 @@
 mocks that are already running.
 """
 import datetime
+import io
 import json
 import os
 import re
@@ -970,7 +971,9 @@ class WhenSapCannotBeAsked(unittest.TestCase):
                 state["done"] = True
                 if deliver:
                     real(verb, path, body, content_type)
-                raise urllib.error.URLError("timed out")
+                # Raw, as urllib raises a time limit run out waiting for the
+                # answer: a URLError is a request that never reached SAP (#98).
+                raise TimeoutError("timed out")
             return real(verb, path, body, content_type)
         return unittest.mock.patch.object(self.sap, "request", request)
 
@@ -1116,6 +1119,96 @@ class WhenSapCannotBeAsked(unittest.TestCase):
             [blocked] = self.check.run()
         self.assertEqual(blocked["status"], "blocked")
         self.assertIn("is already in SAP", blocked["problems"][0])
+        self.assertEqual(len(self.posted_ones()), 1)
+
+    def gateway_answers_once(self, status, deliver):
+        """A gateway answers `status` for one invoice IDoc: after SAP took
+        it, with `deliver`."""
+        real, state = self.sap.request, {"done": False}
+
+        def request(verb, path, body=None, content_type="application/json"):
+            if verb == "POST" and "/sap/bc/idoc" in path and not state["done"]:
+                state["done"] = True
+                if deliver:
+                    real(verb, path, body, content_type)
+                raise urllib.error.HTTPError(path, status, "Gateway", {}, io.BytesIO(b""))
+            return real(verb, path, body, content_type)
+        return unittest.mock.patch.object(self.sap, "request", request)
+
+    def test_a_gateway_that_gave_up_is_no_answer_to_the_idoc(self):
+        """#98: a 502 or 504 was taken as SAP holding nothing, and a second
+        copy of an invoice SAP had posted was sent."""
+        for status in (502, 504):
+            for durable, said in ((False, "may hold it already; it was not sent again"),
+                                  (True, "is already in SAP")):
+                with self.subTest(status=status, durable=durable):
+                    self.setUp()
+                    if durable:
+                        self.check = DurableInvoiceCheck(self.sap, EDI, our_id="ACME")
+                    with self.gateway_answers_once(status, deliver=True):
+                        [waiting] = self.check.run()
+                        self.assertEqual(waiting["status"], "waiting")
+                        self.assertIn("SAP's gateway answered %d to the invoice IDoc, so "
+                                      "SAP may have it" % status, waiting["problems"][0])
+                        [blocked] = self.check.run()
+                    self.assertEqual(blocked["status"], "blocked")
+                    self.assertIn(said, blocked["problems"][0])
+                    self.assertEqual(len(self.posted_ones()), 1, "one, not two")
+
+    def test_an_idoc_whose_new_token_could_not_be_fetched_is_sent_again(self):
+        """Review of #115: the token expired at the IDoc, and the fetch of a
+        new one failed. SAP never had the IDoc, and the next run blocked it
+        as one SAP may hold, and nothing was posted."""
+        failures = {
+            502: urllib.error.HTTPError("token", 502, "Bad Gateway", {}, io.BytesIO(b"")),
+            504: urllib.error.HTTPError("token", 504, "Gateway", {}, io.BytesIO(b"")),
+            "refused": urllib.error.URLError(ConnectionRefusedError("refused")),
+            "timeout": TimeoutError("timed out"),
+            401: urllib.error.HTTPError("token", 401, "Unauthorized", {}, io.BytesIO(b"")),
+            503: urllib.error.HTTPError("token", 503, "Unavailable", {}, io.BytesIO(b"")),
+        }
+        for how, failure in failures.items():
+            with self.subTest(how=how):
+                self.setUp()
+                control(SAP, "POST", "/_mock/faults", {
+                    "match": "/sap/bc/idoc", "method": "POST", "scenario": "csrf",
+                    "count": 1})
+                real, fetched = self.sap._fetch_token, []
+
+                def fetch():
+                    fetched.append(1)
+                    if len(fetched) == 1:   # the new one, after the IDoc's 403
+                        raise failure
+                    return real()
+                with unittest.mock.patch.object(self.sap, "_fetch_token", fetch):
+                    [waiting] = self.check.run()
+                    self.assertEqual(waiting["status"], "waiting", waiting)
+                    [posted] = self.check.run()
+                self.assertEqual(posted["status"], "posted", posted)
+                self.assertEqual((len(fetched), len(self.posted_ones())), (2, 1))
+
+    def test_an_idoc_sap_refused_the_connection_for_is_sent_again(self):
+        """Refused: it never reached SAP, so nothing of it is there to find."""
+        real, state = self.sap.request, {"done": False}
+
+        def request(verb, path, body=None, content_type="application/json"):
+            if verb == "POST" and "/sap/bc/idoc" in path and not state["done"]:
+                state["done"] = True
+                raise urllib.error.URLError(ConnectionRefusedError("refused"))
+            return real(verb, path, body, content_type)
+        with unittest.mock.patch.object(self.sap, "request", request):
+            [waiting] = self.check.run()
+            self.assertIn("did not reach SAP", waiting["problems"][0])
+            [posted] = self.check.run()
+        self.assertEqual(posted["status"], "posted")
+        self.assertEqual(len(self.posted_ones()), 1)
+
+    def test_a_check_that_asks_sap_sends_it_again_after_a_gateway_when_sap_had_none(self):
+        self.check = DurableInvoiceCheck(self.sap, EDI, our_id="ACME")
+        with self.gateway_answers_once(504, deliver=False):
+            self.assertEqual(self.check.run()[0]["status"], "waiting")
+            [posted] = self.check.run()
+        self.assertEqual(posted["status"], "posted")
         self.assertEqual(len(self.posted_ones()), 1)
 
     def test_a_check_that_asks_sap_sends_it_again_when_it_never_arrived(self):

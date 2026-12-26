@@ -661,7 +661,9 @@ class WhenSomethingFailsHalfWay(EInvoiceCase):
             answer = real(verb, path, body, content_type)
             if verb == "POST" and path == "/sap/bc/idoc" and not lost:
                 lost.append(path)
-                raise urllib.error.URLError("timed out")
+                # Sent, and the answer lost: raw, as urllib raises one waiting
+                # for it. A URLError is one that never reached SAP (#98).
+                raise TimeoutError("timed out")
             return answer
 
         with unittest.mock.patch.object(self.p2p.check.sap, "request", request):
