@@ -724,20 +724,52 @@ class PaymentRun:
             item.run_id = item.run_date = ""
 
     def write_claim(self, item: Item, identification: str, date: Optional[str]) -> str:
-        """Write a run's key on an invoice, or take it off. "" or what went wrong."""
+        """Write a run's key on an invoice, or take it off. "" or what went wrong.
+
+        A write SAP did not answer may have been done. It is read back: a
+        claim SAP took and did not say so left the invoice skipped by this
+        run and held by every later one as in payment with it, so no run paid
+        it (#98). What SAP holds is what counts.
+        """
         number, year = item.invoice.split("/")
         try:
             self.session.write(
                 "PATCH", "%s(SupplierInvoice='%s',FiscalYear='%s')" % (INVOICES, number, year),
                 json.dumps({"PaymentRunID": identification, "PaymentRunDate": date}),
                 "application/json")
-        except urllib.error.HTTPError as error:
-            return "SAP answered %d to the payment run on invoice %s: %s" % (
-                error.code, number, error.read().decode("utf-8", "replace")[:200])
         except (urllib.error.URLError, OSError) as error:
-            return unanswered("SAP", "the payment run was not written on invoice %s"
-                              % number, error)
+            if isinstance(error, urllib.error.HTTPError) and not net.may_be_done(error):
+                return "SAP answered %d to the payment run on invoice %s: %s" % (
+                    error.code, number, error.read().decode("utf-8", "replace")[:200])
+            # No answer, or a gateway's 502 or 504, which says nothing of
+            # what SAP did: what SAP holds is read back.
+            said = (unanswered("SAP", "the payment run was not written on invoice %s"
+                               % number, error)
+                    if not isinstance(error, urllib.error.HTTPError) else
+                    "SAP's gateway answered %d, so the payment run was not written on "
+                    "invoice %s" % (error.code, number))
+            try:
+                rows = odata(self.sap, INVOICES, **{
+                    "$filter": "SupplierInvoice eq '%s' and FiscalYear eq '%s'"
+                               % (number, year),
+                    "$select": "PaymentRunID,PaymentRunDate"})
+            except (urllib.error.URLError, OSError):
+                return ("%s; nor could it be read back, so SAP may hold it with payment "
+                        "run %r" % (said, identification or item.run_id))
+            if rows and self.holds(rows[0], identification, date):
+                return ""       # SAP did it, and did not say so
+            return said
         return ""
+
+    @staticmethod
+    def holds(row: Dict, identification: str, date: Optional[str]) -> bool:
+        """Whether an invoice as SAP has it carries this claim: the run's
+        identification and its date together, as `hold_back` reads a claim,
+        since a run of the same name on another day is another run. A claim
+        taken off is no identification, whatever date is left."""
+        if (row.get("PaymentRunID") or "") != identification:
+            return False
+        return not identification or sap_date(row.get("PaymentRunDate")) == sap_date(date)
 
     def payment_file(self, run: Run, items: List[Item]) -> str:
         ET.register_namespace("", PAIN001)
