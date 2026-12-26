@@ -192,9 +192,17 @@ class TellingTheSupplier(unittest.TestCase):
         self.assertIn("remittance-total-not-parts", rules, message)
 
     def test_an_advice_dated_after_the_payment_settles_is_refused(self):
-        """The two mocks keep separate clocks: this date is judged by mock-edi's."""
-        ahead = (datetime.date.today()
-                 + datetime.timedelta(days=30)).strftime("%Y%m%d")
+        """The two mocks keep separate clocks: this date is judged by mock-edi's.
+
+        Thirty days ahead of mock-edi's clock, read from mock-edi, not of the
+        computer's: a reset does not put that clock back, and the tests that
+        tell a supplier about a payment made on its due date move it a month
+        on. After them, a date thirty days from today was in mock-edi's past.
+        """
+        request = urllib.request.Request(EDI + "/_mock/advance?seconds=0", method="POST")
+        with urllib.request.urlopen(request) as response:
+            now = datetime.datetime.fromisoformat(json.loads(response.read())["clock"])
+        ahead = (now.date() + datetime.timedelta(days=30)).strftime("%Y%m%d")
         clearing, _ = self.a_payment_of(("E1", "1190.00"), date=ahead)
 
         out = self.tell(clearing)
