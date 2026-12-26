@@ -179,6 +179,14 @@ says so where it does.
   says nothing of what SAP did. One that never reached SAP, because the
   connection was refused or the CSRF token could not be fetched
   (`net.never_sent`), waits for the next run instead, as after a `5xx`.
+- **A payment run's claim SAP took without answering is read back**
+  ([#98]). A run writes its key on each invoice before paying it. When SAP
+  wrote it and the answer was lost, the run skipped the invoice, and every
+  later run held it as in payment with that run, so nothing paid it. The
+  invoice is now read back, after no answer or a gateway's `502` or `504`:
+  a claim SAP holds with this run's identification and date is this run's,
+  and it is paid. One that cannot be read back is skipped, saying SAP may
+  hold it.
 
 ## [0.8.0] - 2026-12-14
 
