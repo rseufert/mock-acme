@@ -268,6 +268,10 @@ class Bridge:
           confirmed (#77). It is not sent again: SAP has it, and posting it
           is done there once what stopped it is put right.
         - an ORDRSP SAP refused with any other 4xx, such as a 400 for the IDoc.
+        - an ORDRSP SAP did not answer, or a gateway answered for it with a
+          502 or 504 (`net.may_be_done`). SAP may have it, and a second copy
+          would confirm the order twice (#98). It stopped the run, and the
+          next one sent it again.
           It was sent again on every run, for ever, and nothing said so (#100).
 
         Two 855s for one order in one run are both sent to SAP, in the order
@@ -308,6 +312,11 @@ class Bridge:
                                            ordrsp_idoc(po_number, lines), "application/xml")
             except urllib.error.HTTPError as error:
                 said = _said(error)
+                if net.may_be_done(error):
+                    self.hold(doc, results, lines, None, exceptions, [
+                        "SAP's gateway answered %d to the ORDRSP, so SAP may have it, and "
+                        "it was not sent again: %s" % (error.code, said)])
+                    continue
                 if net.try_again(error):
                     # SAP could not, this time, or refused who asked and not
                     # what was sent: the 855 stays, and is tried again.
@@ -322,6 +331,14 @@ class Bridge:
                 self.hold(doc, results, lines, None, exceptions, [
                     "SAP refused the ORDRSP with %d, and it was not sent again: %s"
                     % (error.code, said)])
+                continue
+            except (urllib.error.URLError, OSError) as error:
+                # No answer: SAP may have it. Sent again, SAP would take a
+                # second confirmation of the order. It stopped the run, and
+                # the next one sent it again (#98).
+                self.hold(doc, results, lines, None, exceptions, [
+                    "SAP did not answer the ORDRSP, so SAP may have it, and it was not "
+                    "sent again: %s" % getattr(error, "reason", error)])
                 continue
             if receipt.get("STATUS") != "53":
                 self.hold(doc, results, lines, receipt.get("DOCNUM"), exceptions, [

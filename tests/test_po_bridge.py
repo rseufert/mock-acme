@@ -10,11 +10,13 @@ The walkthrough: https://rickseufert.com/blog/2026/09/24/testing-an-sap-to-edi-i
 import json
 import os
 import tempfile
+import time
 import unittest
 import unittest.mock
 import urllib.error
 import urllib.request
 
+from mockacme import net
 from mockacme.po_bridge import PO_SERVICE, BadState, Bridge, Sap
 
 SAP = os.environ.get("SAP_URL", "http://127.0.0.1:8000")
@@ -180,14 +182,15 @@ class PurchaseOrderToSupplier(unittest.TestCase):
                     raise urllib.error.URLError("timed out")
             return real(method, path, body, content_type)
         with unittest.mock.patch.object(self.sap, "request", request):
-            with self.assertRaises(urllib.error.URLError):
-                bridge.receive()
+            results = bridge.receive()
+        # #98: no answer is held, since SAP may have it, where it stopped the
+        # run and the next one sent it again.
+        self.assertEqual((results[self.po]["posted"], results[later]["posted"]),
+                         (True, False))
         again = Bridge(self.sap, EDI, our_id="ACME", supplier_id="MOCKEDI", state=state)
-        self.assertEqual(len(again.pending), 1)
-        self.assertEqual(len(again.receive()), 1)
-        self.assertEqual(sorted(control(SAP, "GET", "/sap/bc/idoc/" + i["docnum"])["payload"]
-                                .split("<BELNR>")[1].split("<")[0]
-                                for i in self.ordrsp_idocs()), sorted([self.po, later]))
+        self.assertEqual((len(again.pending), len(again.held)), (0, 1))
+        self.assertEqual(again.receive(), {})
+        self.assertEqual(len(self.ordrsp_idocs()), 1)
 
     def test_a_state_file_not_as_written_is_refused_by_name(self):
         state = self.state_file()
@@ -279,6 +282,35 @@ class PurchaseOrderToSupplier(unittest.TestCase):
         idocs = sorted(self.ordrsp_idocs(), key=lambda i: i["docnum"])
         self.assertEqual(len(idocs), 2)
         self.assertEqual(idocs[-1]["docnum"], result["idoc"])
+
+    def test_an_ordrsp_sap_took_without_answering_in_time_is_not_sent_again(self):
+        """#98: the time ran out after SAP had it, the run stopped, and the
+        next run confirmed the order a second time."""
+        later = self.another_order()
+        self.bridge.send(self.po)
+        self.bridge.send(later)
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "scenario": "slow", "count": 1})
+        with unittest.mock.patch.object(net, "TIMEOUT", 0.5):
+            results = self.bridge.receive()
+        held = results[self.po]
+        self.assertEqual((held["posted"], held["waiting"]), (False, False))
+        self.assertIn("SAP did not answer the ORDRSP, so SAP may have it", held["problems"][0])
+        self.assertTrue(results[later]["posted"], "and the run goes on")
+        time.sleep(3.5)                 # SAP finishes the slow one
+        self.assertEqual(self.bridge.receive(), {}, "held, and not sent again")
+        self.assertEqual(len(self.ordrsp_idocs()), 2, "one for each order")
+
+    def test_a_gateway_that_gave_up_is_no_answer(self):
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "status": 504,
+            "message": "Gateway Time-out", "count": 1})
+        self.bridge.send(self.po)
+        held = self.bridge.receive()[self.po]
+        self.assertEqual((held["posted"], held["waiting"]), (False, False))
+        self.assertIn("SAP's gateway answered 504 to the ORDRSP, so SAP may have it",
+                      held["problems"][0])
+        self.assertEqual((self.bridge.pending, len(self.bridge.held)), ([], 1))
 
     def test_two_855s_for_one_order_leave_both_results(self):
         """#100: the second overwrote the first in the results."""

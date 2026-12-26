@@ -36,3 +36,16 @@ def try_again(error: urllib.error.HTTPError) -> bool:
     to do with the document. A document given up for a login that was refused
     is lost, though nothing is wrong with it. Any other 4xx is an answer."""
     return error.code >= 500 or error.code in NOT_ABOUT_THE_DOCUMENT
+
+
+# Answered by a gateway between us and the system, not by the system: a bad
+# answer from it (502), or none in time (504).
+FROM_A_GATEWAY = (502, 504)
+
+
+def may_be_done(error: urllib.error.HTTPError) -> bool:
+    """Whether a write refused this way may have been done all the same
+    (#98). A gateway that gave up waiting says nothing of what the system
+    behind it did, which is the same as no answer at all: sent again, a write
+    the system did is done twice."""
+    return error.code in FROM_A_GATEWAY
