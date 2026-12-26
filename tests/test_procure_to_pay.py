@@ -982,6 +982,35 @@ class TestTheSupplierIsTold(PurchaseCase):
         self.assertEqual(told["advice"]["total"], Decimal("1750.00"))
         self.assertEqual(self.only_message(told)["disagreements"], [])
 
+    def test_a_netted_payment_is_one_advice_with_the_credit_memo_taken_off(self):
+        """#104: the supplier is told which invoice was paid and which credit
+        memo was taken off it, and that the two come to what arrived."""
+        self.purchase()
+        [approved] = self.p2p.approve()
+        self.sap.request("POST", "/sap/bc/idoc/idoc_xml", """<?xml version="1.0"?>
+<INVOIC02><IDOC BEGIN="1">
+<EDI_DC40 SEGMENT="1"><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP></EDI_DC40>
+<E1EDK01 SEGMENT="1"><CURCY>EUR</CURCY><BSART>CRME</BSART></E1EDK01>
+<E1EDKA1 SEGMENT="1"><PARVW>LF</PARVW><PARTN>%s</PARTN></E1EDKA1>
+<E1EDK02 SEGMENT="1"><QUALF>009</QUALF><BELNR>CM-104</BELNR></E1EDK02>
+<E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>250.00</SUMME></E1EDS01>
+</IDOC></INVOIC02>""" % GLOBEX, "application/xml")
+        run = self.pay_what_is_due()
+        [payment] = run.items
+        self.assertEqual((payment.status, payment.amount), ("cleared", "1000.00"), run.problems)
+        self.supplier_clock_reaches(self.bank_today())
+
+        [told] = self.advise(run)
+
+        self.assertEqual(sorted((row["reference"], row["amount"])
+                                for row in told["advice"]["invoices"]),
+                         sorted([(approved["invoice"], Decimal("1250.00")),
+                                 ("CM-104", Decimal("-250.00"))]))
+        self.assertEqual(told["advice"]["total"], Decimal("1000.00"))
+        message = self.only_message(told)
+        self.assertTrue(message["accepted"], message["findings"])
+        self.assertEqual(message["disagreements"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

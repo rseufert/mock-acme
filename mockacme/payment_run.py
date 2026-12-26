@@ -26,6 +26,12 @@ What it gets right that is easy to get wrong:
   supplier's remittance and the bank statement will both carry back. The open
   item does not have it, so each item is joined to its supplier invoice
   through the accounting document.
+- **Except where a supplier has a credit memo open.** Then their invoices
+  less their credit memos are one payment for the difference, as F110 pays
+  (#104), carried by the invoice with the first reference. The statement
+  brings back that one reference, and SAP clears the set only when the line
+  names every document, so `quote_sets` finds the rest in SAP by the run's
+  claim. See `net`.
 - **The account is the one the invoice names** (`BPBankAccountInternalID`),
   not whichever of the supplier's accounts comes back first.
 - **The run is its own identity.** `MsgId` is made of the run date and the
@@ -176,6 +182,21 @@ def credit_memo(row: Dict) -> bool:
     return row.get("DebitCreditCode") == "S"
 
 
+# A payment run's MsgId (`Run.msg_id`), read back off a statement line: the
+# run's date and identification, which is what its claims in SAP carry.
+SENT_AS = re.compile(r"F110-(\d{8})-(.{1,%d})$" % RUN_ID_LENGTH)
+
+
+def amount_of(row: Dict) -> Decimal:
+    return abs(Decimal(row["AmountInTransactionCurrency"])).quantize(Decimal("0.01"))
+
+
+def owed(items: Iterable["Item"]) -> Decimal:
+    """What a set of documents comes to: invoices less credit memos."""
+    return sum((-Decimal(i.invoiced or i.amount) if i.credit
+                else Decimal(i.invoiced or i.amount) for i in items), Decimal("0.00"))
+
+
 def to_sap_date(day: datetime.date) -> str:
     """A date as OData V2 writes one in JSON: `/Date(1788220800000)/`."""
     return "/Date(%d)/" % ((day - datetime.date(1970, 1, 1)).days * 86400000)
@@ -304,6 +325,31 @@ class Item:
     invoice: str = ""           # supplier invoice/fiscal year: where a claim is written
     run_id: str = ""            # the payment run SAP says has it in flight, if any,
     run_date: str = ""          # and that run's date
+    credit: bool = False        # a credit memo: money the supplier owes back (#95)
+    # A payment that nets (#104): the supplier's other invoices and their credit
+    # memos, paid in this item's one transfer, whose `amount` is then the net.
+    netted: List["Item"] = field(default_factory=list)
+    invoiced: str = ""          # this item's own amount, where `amount` is a net
+
+    def members(self) -> List["Item"]:
+        """Every document this payment settles: itself, then what it nets."""
+        return [self] + self.netted
+
+    def release_order(self) -> List["Item"]:
+        """The order a set's claims come off in (#104): the other invoices,
+        then the credit memos, and this one, whose reference the bank knows
+        the payment by, last. A crash part way leaves a set with this one in
+        it, or this one alone, and either is found again by its reference."""
+        return ([m for m in self.netted if not m.credit]
+                + [m for m in self.netted if m.credit] + [self])
+
+    def claim_order(self) -> List["Item"]:
+        """The order a set's claims go on in (#104): every credit memo before
+        any invoice. A crash part way leaves the credit memos claimed with
+        some of the invoices, or none of the invoices, and never invoices
+        claimed without what is to be taken off them."""
+        return ([m for m in self.netted if m.credit]
+                + [m for m in self.netted if not m.credit] + [self])
 
 
 @dataclass
@@ -422,8 +468,10 @@ class PaymentRun:
             run.problems.append(unanswered("SAP", "no open item was selected", error))
             return run
         self.hold_back(run, self.late_refusals(run))
+        self.net(run)
         self.send(run)
         self.read_status(run)
+        self.follow(run)
         return run
 
     def refusal(self, identification: str) -> str:
@@ -448,6 +496,8 @@ class PaymentRun:
         """
         ours = (run.identification, run.run_on.isoformat())
         unread = (late or {}).get("unread", "")
+        if late and not unread:
+            self.refused_sets(run, late)
         for item in run.items:
             if item.status != "selected":
                 continue
@@ -483,6 +533,41 @@ class PaymentRun:
                                "has not been cleared or refused since"
                                % (held["msg_id"], held["run_on"]))
 
+    def refused_sets(self, run: Run, late: Dict) -> None:
+        """A netted payment another run sent, that the bank refused after it
+        accepted it (#104). The refusal names the payment by one reference,
+        the carrier's, and every document it would have settled holds that
+        run's claim. So the documents one run claimed for one supplier, with a
+        credit memo among them, are looked up together, and a refusal of any
+        releases them all, carrier last, as `PaymentRun.release` would."""
+        ours = (run.identification, run.run_on.isoformat())
+        sets: Dict[Tuple[str, str, str], List[Item]] = {}
+        for item in run.items:
+            if item.status == "selected" and item.run_id and (item.run_id, item.run_date) != ours:
+                sets.setdefault((item.run_id, item.run_date, item.supplier), []).append(item)
+        for (run_id, run_date, supplier), members in sets.items():
+            if not any(m.credit for m in members):
+                continue    # payments of one invoice each: `hold_back` reads those
+            for carrier in members:
+                if carrier.credit:
+                    continue
+                code, words = self.refused_later(carrier, late)
+                if not code:
+                    continue
+                payment = Item(document=carrier.document, supplier=supplier,
+                               reference=carrier.reference, invoice=carrier.invoice,
+                               run_id=carrier.run_id, run_date=carrier.run_date,
+                               netted=[m for m in members if m is not carrier])
+                self.release(run, payment)
+                carrier.run_id, carrier.run_date = payment.run_id, payment.run_date
+                if not carrier.run_id:
+                    run.problems.append(
+                        "the bank refused %s from payment run %s of %s after it had "
+                        "accepted it (%s: %s), so that run's claims on the %d documents "
+                        "it netted were taken off and this run pays them"
+                        % (carrier.reference, run_id, run_date, code, words, len(members)))
+                break
+
     def nacha_refusal(self, identification: str) -> str:
         """Why this run cannot be a NACHA file from this company, or "".
 
@@ -516,67 +601,203 @@ class PaymentRun:
 
     def select(self, run_on: datetime.date) -> List[Item]:
         items = []
-        # A supplier's credit memo, by supplier: what they owe back (#95).
-        credits: Dict[str, List[Tuple[str, Decimal, str]]] = {}
         for row in odata(self.sap, ITEMS, **{"$filter": OPEN_SUPPLIER_ITEMS}):
             due = sap_date(row.get("NetDueDate"))
-            if credit_memo(row):
-                # A debit on the supplier's account: money they owe back, not
-                # money owed to them. It was paid to them with abs() as one
-                # more invoice. Due or not, it is theirs to settle against
-                # what is owed them, so it is noted whatever its date.
-                amount = abs(Decimal(row["AmountInTransactionCurrency"])).quantize(
-                    Decimal("0.01"))
-                credits.setdefault(row["Supplier"], []).append(
-                    (row["AccountingDocument"], amount, row["TransactionCurrency"]))
-                # In the run's list, so that money owed back is seen even by a
-                # run with nothing of that supplier's to pay.
-                items.append(Item(
-                    document="%s/%s/%s" % (row["CompanyCode"], row["FiscalYear"],
-                                           row["AccountingDocument"]),
-                    supplier=row["Supplier"], currency=row["TransactionCurrency"],
-                    due_on=due.isoformat() if due else "", amount=str(amount),
-                    status="skipped",
-                    reason="a credit memo of %s %s: money supplier %s owes back, which "
-                           "this run does not pay" % (amount, row["TransactionCurrency"],
-                                                      row["Supplier"])))
-                continue
-            if due is None or due > run_on:
+            credit = credit_memo(row)
+            # A credit memo is a debit on the supplier's account: money they
+            # owe back, not money owed to them (#95). Due or not, it is theirs
+            # to settle against what is owed them, so it is taken whatever its
+            # date, and `net` takes it off their invoices (#104).
+            if not credit and (due is None or due > run_on):
                 continue
             item = Item(document="%s/%s/%s" % (row["CompanyCode"], row["FiscalYear"],
                                                row["AccountingDocument"]),
-                        supplier=row["Supplier"], due_on=due.isoformat(),
-                        currency=row["TransactionCurrency"],
+                        supplier=row["Supplier"], due_on=due.isoformat() if due else "",
+                        currency=row["TransactionCurrency"], credit=credit,
                         run_id=row.get("PaymentRunID") or "",
                         amount=str(abs(Decimal(row["AmountInTransactionCurrency"]))
                                    .quantize(Decimal("0.01"))))
             claimed_on = sap_date(row.get("PaymentRunDate"))
             item.run_date = claimed_on.isoformat() if claimed_on else ""
-            self.complete(item, row)
+            if credit:
+                self.complete_credit(item, row)
+            else:
+                self.complete(item, row)
             items.append(item)
-        # SAP's F110 nets a supplier's credit memos against their invoices and
-        # pays the difference. This run pays whole invoices, one payment each,
-        # and SAP clears each by its reference, so it cannot pay a difference:
-        # a supplier with a credit memo open is paid nothing, and left for a
-        # person to settle, rather than paid more than they are owed (#95).
-        for item in items:
-            owed_back = credits.get(item.supplier)
-            if owed_back and item.status == "selected":
-                item.status, item.reason = "skipped", (
-                    "supplier %s has %s open, which SAP's payment run would net "
-                    "against this invoice; this run pays whole invoices only, so it "
-                    "is left for a person" % (item.supplier, "; ".join(
-                        "credit memo %s of %s %s" % (document, amount, currency)
-                        for document, amount, currency in owed_back)))
         items.sort(key=lambda i: (i.supplier, i.reference, i.document))
+        return items
+
+    def complete_credit(self, item: Item, row: Dict) -> None:
+        """A credit memo's invoice and reference: where its claim is written,
+        and what the statement must quote for SAP to take it off (#104). No
+        account: nothing is paid to it."""
+        invoices = odata(self.sap, INVOICES, **{"$filter": (
+            "AccountingDocument eq '%s' and FiscalYear eq '%s' and CompanyCode eq '%s'"
+            % (row["AccountingDocument"], row["FiscalYear"], row["CompanyCode"]))})
+        if not invoices:
+            item.status, item.reason = "skipped", "no supplier invoice for this credit memo"
+            return
+        invoice = invoices[0]
+        item.invoice = "%s/%s" % (invoice["SupplierInvoice"], invoice["FiscalYear"])
+        item.reference = invoice["SupplierInvoiceIDByInvcgParty"]
+        if not item.reference:
+            item.status, item.reason = "skipped", "the credit memo has no supplier reference"
+        elif len(item.reference) > 35 or unprintable(item.reference):
+            # Quoted in the payment's remittance, which holds 35, and on the
+            # statement SAP is sent: one that cannot be quoted cannot be netted.
+            item.status, item.reason = "skipped", (
+                "reference %r is not up to 35 printable ASCII characters, as a "
+                "payment's remittance quotes one%s" % (item.reference, naming(item.reference)))
+        elif item.currency != self.currency:
+            item.status, item.reason = "skipped", (
+                "a credit memo in %s, which a run paying %s does not net"
+                % (item.currency, self.currency))
+
+    def net(self, run: Run) -> None:
+        """Take each supplier's credit memos off their invoices: one payment
+        for the difference, as SAP's F110 pays (#104).
+
+        A supplier's selected invoices and credit memos become one payment,
+        carried by the invoice with the first reference, whose `amount` is
+        then the net; the rest are its `netted`. When the credit memos come to
+        as much as the invoices or more, nothing is paid, and they are carried
+        forward to a run with more to pay. An invoice this run cannot pay is
+        left out, for its own reason, and the rest net without it. A credit
+        memo that cannot be quoted holds the supplier's invoices: paid whole,
+        the supplier would be paid more than they are owed.
+
+        **A run started again pays what it claimed.** A document claimed by
+        this run may be in the file the bank already has, so the payment is
+        exactly the documents that carry this run's claim, and what has come
+        due or been credited since waits for the next run. Credit memos are
+        claimed first (`Item.claim_order`), so a crash leaves them all claimed
+        with some invoices, which is a smaller net, or no invoice at all, and
+        then no file can have gone: the claims come off and the set is formed
+        again. Likewise a claimed part that nets to nothing.
+
+        In NACHA mode nothing is netted: an entry has one reference and so
+        does a BAI2 statement, so the supplier's invoices are left for a person.
+        Then the duplicate reference check, on the payments alone.
+        """
+        ours = (run.identification, run.run_on.isoformat())
+        by_supplier: Dict[str, List[Item]] = {}
+        for item in run.items:
+            by_supplier.setdefault(item.supplier, []).append(item)
+        carriers = {}
+        for supplier, group in by_supplier.items():
+            credits = [i for i in group if i.credit and i.currency == self.currency]
+            if not credits:
+                continue
+            invoices = [i for i in group if not i.credit and i.status == "selected"]
+            open_credits = [i for i in credits if i.status == "selected"]
+            if self.nacha:
+                for item in invoices:
+                    item.status, item.reason = "skipped", (
+                        "supplier %s has %s open, which SAP's payment run would net "
+                        "against this invoice; an ACH entry and a BAI2 statement carry "
+                        "one reference, so it is left for a person" % (
+                            supplier, "; ".join("credit memo %s of %s %s" % (
+                                c.document.rsplit("/", 1)[-1], c.amount, c.currency)
+                                for c in credits)))
+                for item in open_credits:
+                    item.status, item.reason = "skipped", (
+                        "a credit memo of %s %s: money supplier %s owes back, which "
+                        "this run does not net" % (item.amount, item.currency, supplier))
+                continue
+            # Before this run skips any of them: a credit memo `complete_credit`
+            # could not quote, not one another run holds.
+            unquotable = [c for c in credits if c.status == "skipped"
+                          and not c.reason.startswith("in payment")]
+            claimed = [i for i in invoices + open_credits if (i.run_id, i.run_date) == ours]
+            if claimed:
+                if (any(not i.credit for i in claimed)
+                        and owed(claimed) > 0):
+                    for item in invoices + open_credits:
+                        if item not in claimed:
+                            item.status, item.reason = "skipped", (
+                                "not in this run's payment to supplier %s when it was "
+                                "sent; left for the next run" % supplier)
+                    invoices = [i for i in claimed if not i.credit]
+                    open_credits = [i for i in claimed if i.credit]
+                    unquotable = []     # the payment went as it was claimed
+                else:
+                    # No file with these can have gone: its carrier would be
+                    # an invoice, and its net more than nothing.
+                    for item in sorted(claimed, key=lambda i: i.credit):
+                        self.let_go(run, item)
+                    if any(i.run_id for i in claimed):
+                        for item in invoices + open_credits:
+                            item.status, item.reason = "skipped", (
+                                "part of supplier %s's payment is still claimed in SAP "
+                                "by this run, which could not be taken off" % supplier)
+                        continue
+            if unquotable:
+                for item in invoices:
+                    item.status, item.reason = "skipped", (
+                        "supplier %s has %s, which cannot be netted against this "
+                        "invoice, so it is left for a person" % (supplier, "; ".join(
+                            "credit memo %s (%s)" % (c.document.rsplit("/", 1)[-1],
+                                                     c.reason) for c in unquotable)))
+                for item in open_credits:
+                    item.status, item.reason = "skipped", (
+                        "carried forward: supplier %s has another credit memo that "
+                        "cannot be netted" % supplier)
+                continue
+            if not open_credits:
+                continue
+            references = [i.reference for i in invoices + open_credits]
+            if len(set(references)) != len(references):
+                for item in invoices + open_credits:
+                    item.status, item.reason = "skipped", (
+                        "two of supplier %s's documents have the same reference, so "
+                        "the payment could not say which it settles" % supplier)
+                continue
+            net = owed(invoices + open_credits)
+            if not invoices:
+                for item in open_credits:
+                    item.status, item.reason = "skipped", (
+                        "carried forward: supplier %s has no invoice due in this run to "
+                        "take it off" % supplier)
+                continue
+            if net <= 0:
+                for item in invoices + open_credits:
+                    item.status, item.reason = "skipped", (
+                        "carried forward: supplier %s's credit memos (%s %s) come to as "
+                        "much as the invoices due (%s %s) or more, so nothing is paid"
+                        % (supplier, owed(open_credits).copy_negate(), self.currency,
+                           owed(invoices), self.currency))
+                continue
+            invoices.sort(key=lambda i: i.reference)
+            carrier = invoices[0]
+            carrier.invoiced = carrier.amount
+            carrier.netted = invoices[1:] + sorted(open_credits, key=lambda i: i.reference)
+            carrier.amount = str(net)
+            carriers[id(carrier)] = carrier
+        netted = {id(m) for c in carriers.values() for m in c.netted}
+        run.items = [i for i in run.items if id(i) not in netted]
+        for item in run.items:
+            if item.credit and item.status == "selected":
+                item.status, item.reason = "skipped", (
+                    "carried forward: supplier %s has no invoice due in this run to "
+                    "take it off" % item.supplier)
         # Two suppliers may use the same invoice number; two payments in one
         # file must not share an EndToEndId, or the pain.002 cannot say which.
         seen = set()
-        for item in items:
+        for item in run.items:
             if item.status == "selected" and item.reference in seen:
                 item.status, item.reason = "skipped", "another item in this run has the same reference"
             seen.add(item.reference)
-        return items
+        self.follow(run)
+
+    @staticmethod
+    def follow(run: Run) -> None:
+        """What became of a payment is what became of what it netted, until
+        SAP clears or reopens each document for itself (`settle`)."""
+        for carrier in run.items:
+            for member in carrier.netted:
+                if member.status not in ("cleared", "returned"):
+                    member.status = carrier.status
+                    member.reason = carrier.reason
 
     def complete(self, item: Item, row: Dict) -> None:
         """The invoice behind an open item, and the account it is to be paid into."""
@@ -671,7 +892,7 @@ class PaymentRun:
         if not paying:
             return
         if self.register:
-            self.register.hold(paying, run)
+            self.register.hold([m for i in paying for m in i.members()], run)
         run.http_status, body = call(
             self.bank, "POST", "/payments",
             self.nacha_file(run, paying) if self.nacha else self.payment_file(run, paying),
@@ -702,15 +923,38 @@ class PaymentRun:
         second payment this exists to prevent.
         """
         for item in run.items:
-            if item.status != "selected" or item.run_id:
-                continue    # not being paid, or this run's own from last time
-            said = self.write_claim(item, run.identification, to_sap_date(run.run_on))
-            if said:
-                item.status = "skipped"
-                item.reason = "not claimed in SAP, so not sent: %s" % said
-                run.problems.append("%s was not paid: %s" % (item.reference, said))
-            else:
-                item.run_id, item.run_date = run.identification, run.run_on.isoformat()
+            if item.status != "selected":
+                continue
+            # A payment that nets claims every document it settles, credit
+            # memos first (#104). One SAP did not take is not sent, and what
+            # was claimed for it comes off again.
+            for member in item.claim_order():
+                if member.run_id:
+                    continue    # this run's own from last time
+                said = self.write_claim(member, run.identification,
+                                        to_sap_date(run.run_on))
+                if said:
+                    item.status = "skipped"
+                    item.reason = "not claimed in SAP, so not sent: %s" % said
+                    run.problems.append("%s was not paid: %s" % (item.reference, said))
+                    if item.netted:
+                        self.release(run, item, register=False)
+                    break
+                member.run_id = run.identification
+                member.run_date = run.run_on.isoformat()
+
+    def release(self, run: Run, item: Item, register: bool = True) -> None:
+        """A payment that moved no money: every document it settles is owed
+        again. Their claims come off in `Item.release_order`, and stop at the
+        first SAP does not take, so what is left is still found by the
+        payment's reference (#104)."""
+        for member in item.release_order():
+            if member.run_id:
+                self.let_go(run, member)
+                if member.run_id:
+                    return
+            if register and self.register:
+                self.register.release(member.document)
 
     def let_go(self, run: Run, item: Item) -> None:
         """Take this run's claim off an item the bank refused: it is owed."""
@@ -811,7 +1055,21 @@ class PaymentRun:
                 add(add(add(transfer, "CdtrAgt"), "FinInstnId"), "BICFI", item.bic)
             add(add(transfer, "Cdtr"), "Nm", item.name[:140])
             add(add(add(transfer, "CdtrAcct"), "Id"), "IBAN", item.iban)
-            add(add(transfer, "RmtInf"), "Ustrd", "Invoice %s" % item.reference)
+            remittance = add(transfer, "RmtInf")
+            if not item.netted:
+                add(remittance, "Ustrd", "Invoice %s" % item.reference)
+                continue
+            # A netted payment names each document it settles, the credit
+            # memos as credit notes, for the supplier to see what it is for
+            # (#104). The statement brings back only the EndToEndId.
+            for member in item.members():
+                structured = add(remittance, "Strd")
+                document_info = add(structured, "RfrdDocInf")
+                add(add(add(document_info, "Tp"), "CdOrPrtry"), "Cd",
+                    "CREN" if member.credit else "CINV")
+                add(document_info, "Nb", member.reference)
+                add(add(structured, "RfrdDocAmt"), "CdtNoteAmt" if member.credit
+                    else "DuePyblAmt", member.invoiced or member.amount, Ccy=member.currency)
         return ET.tostring(document, encoding="unicode", xml_declaration=True)
 
     def nacha_file(self, run: Run, items: List[Item]) -> str:
@@ -919,9 +1177,7 @@ class PaymentRun:
         # own claim off. Everything else stays held.
         for item in run.paying():
             if item.status == "rejected":
-                self.let_go(run, item)
-                if self.register:
-                    self.register.release(item.document)
+                self.release(run, item)
 
     def refused_without_a_report(self, run: Run) -> None:
         """A file the bank refused whole, when nothing it sent names the run (#30).
@@ -1107,6 +1363,7 @@ class PaymentRun:
         statements.sort(key=lambda s: (s["day"], int(s["number"] or 0)))
         self.post_statements(run, statements)
         self.refused_after_acceptance(run, late)
+        self.follow(run)
 
     def post_statements(self, run: Run, statements: List[Dict]) -> None:
         """Post the ones SAP does not hold, in order, up to the first it does
@@ -1231,9 +1488,7 @@ class PaymentRun:
             item.status, item.reason = "rejected", code
             run.problems.append("the bank refused %s when it was to settle, after it had "
                                 "accepted it: %s: %s" % (item.reference, code, words))
-            self.let_go(run, item)
-            if self.register:
-                self.register.release(item.document)
+            self.release(run, item)
 
     def own_account(self) -> set:
         """What a statement may name the paying account by: its IBAN, or in a
@@ -1246,12 +1501,123 @@ class PaymentRun:
 
     def post_statement(self, run: Run, statement: Dict) -> Dict:
         try:
+            self.quote_sets(run, statement)
             applied = self.session.post_idoc(self.finsta_of(statement))
         except (urllib.error.URLError, OSError, NotPosted) as error:
             # Recorded against the statement rather than raised: the ones
             # already posted stay posted, and this one is posted next time.
             return self.not_posted(run, statement, error)
         return self.settle(run, statement, applied)
+
+    def quote_sets(self, run: Run, statement: Dict) -> None:
+        """Every document a netted payment settles, on its statement line (#104).
+
+        The bank brings a payment back with the one reference it was sent
+        under, the carrier's, and SAP clears a netted payment only when the
+        line names each document. What the payment settled is in SAP: every
+        document of it carries the claim of the run that sent it, whose
+        identification and date the line's `MsgId` gives (`Run.msg_id`). So
+        the open items one run claimed for one supplier in the statement's
+        currency, with a credit memo among them and the carrier's reference,
+        are the set. They are quoted only when they net to exactly the line:
+        a set that cannot be proved is not quoted, and the line goes to SAP
+        under its one reference, which clears nothing, with a problem saying
+        why. A process that did not send the payment reconciles it the same.
+
+        **A netted payment that comes back** is quoted the same way, for SAP
+        to reopen what it settled. Those documents are cleared, and their
+        claims gone with it, so the set is what SAP's clearing of the
+        carrier's document cleared, when it has a credit memo among it and
+        comes to the line.
+
+        Raises what SAP raises, so that the statement waits rather than
+        going to SAP unable to clear what it pays.
+        """
+        if self.nacha:
+            return
+        for line in statement["lines"]:
+            if line["side"] == "CRDT" and line.get("returned") and not line.get("references"):
+                self.quote_returned_set(line, statement["currency"])
+        lines = [line for line in statement["lines"]
+                 if line["side"] == "DBIT" and not line.get("returned")
+                 and SENT_AS.match(line.get("msg_id") or "")]
+        if not lines:
+            return
+        sets: Dict[Tuple[str, str, str, str], List[Dict]] = {}
+        for row in odata(self.sap, ITEMS, **{"$filter": (
+                "AccountingDocumentItemType eq 'K' and ClearingAccountingDocument eq ''")}):
+            if not row.get("PaymentRunID"):
+                continue
+            claimed_on = sap_date(row.get("PaymentRunDate"))
+            sets.setdefault((row["PaymentRunID"], claimed_on.isoformat() if claimed_on else "",
+                             row["Supplier"], row["TransactionCurrency"]), []).append(row)
+        sets = {key: rows for key, rows in sets.items()
+                if key[3] == statement["currency"] and any(credit_memo(r) for r in rows)}
+        references: Dict[str, str] = {}
+        for line in lines:
+            day, identification = SENT_AS.match(line["msg_id"]).groups()
+            day = "%s-%s-%s" % (day[:4], day[4:6], day[6:])
+            for key, rows in sets.items():
+                if key[:2] != (identification, day):
+                    continue
+                for row in rows:
+                    if row["AccountingDocument"] not in references:
+                        references[row["AccountingDocument"]] = self.reference_of(row)
+                quoted = [references[r["AccountingDocument"]] for r in rows]
+                if line["end_to_end_id"] not in quoted:
+                    continue
+                net = sum((-amount_of(r) if credit_memo(r) else amount_of(r)
+                           for r in rows), Decimal("0.00"))
+                if net != Decimal(line["amount"]) or "" in quoted:
+                    run.problems.append(
+                        "statement %s pays %s %s under %s, but the documents payment run "
+                        "%s of %s claimed for supplier %s (%s) come to %s, so only %s was "
+                        "quoted and SAP clears none of them" % (
+                            statement["number"], line["amount"], statement["currency"],
+                            line["end_to_end_id"], identification, day, key[2],
+                            ", ".join(q or "no reference" for q in quoted), net,
+                            line["end_to_end_id"]))
+                    break
+                line["references"] = [line["end_to_end_id"]] + sorted(
+                    q for q in quoted if q != line["end_to_end_id"])
+                break
+
+    def quote_returned_set(self, line: Dict, currency: str) -> None:
+        reference = line["end_to_end_id"]
+        invoices = odata(self.sap, INVOICES, **{
+            "$filter": "SupplierInvoiceIDByInvcgParty eq '%s'" % reference.replace("'", "''"),
+            "$select": "AccountingDocument,FiscalYear,CompanyCode"})
+        for invoice in invoices:
+            for row in odata(self.sap, ITEMS, **{"$filter": (
+                    "AccountingDocumentItemType eq 'K' and AccountingDocument eq '%s' and "
+                    "FiscalYear eq '%s' and CompanyCode eq '%s'"
+                    % (invoice["AccountingDocument"], invoice["FiscalYear"],
+                       invoice["CompanyCode"]))}):
+                clearing = row.get("ClearingAccountingDocument") or ""
+                if not clearing or row["TransactionCurrency"] != currency:
+                    continue
+                # The payment document's own supplier lines are cleared by
+                # it as well: what it settled is everything else.
+                cleared = [r for r in odata(self.sap, ITEMS, **{"$filter": (
+                    "AccountingDocumentItemType eq 'K' and ClearingAccountingDocument eq '%s'"
+                    % clearing)}) if r["AccountingDocument"] != clearing]
+                if not any(credit_memo(r) for r in cleared):
+                    continue
+                net = sum((-amount_of(r) if credit_memo(r) else amount_of(r)
+                           for r in cleared), Decimal("0.00"))
+                quoted = [self.reference_of(r) for r in cleared]
+                if net == Decimal(line["amount"]) and "" not in quoted:
+                    line["references"] = [reference] + sorted(
+                        q for q in quoted if q != reference)
+                    return
+
+    def reference_of(self, row: Dict) -> str:
+        """The supplier's own number for an open item's document."""
+        invoices = odata(self.sap, INVOICES, **{"$filter": (
+            "AccountingDocument eq '%s' and FiscalYear eq '%s' and CompanyCode eq '%s'"
+            % (row["AccountingDocument"], row["FiscalYear"], row["CompanyCode"])),
+            "$select": "SupplierInvoiceIDByInvcgParty"})
+        return invoices[0].get("SupplierInvoiceIDByInvcgParty", "") if invoices else ""
 
     def settle(self, run: Run, statement: Dict, applied: Dict, already: bool = False,
                ours: Callable[[Dict], bool] = lambda row: True,
@@ -1276,7 +1642,11 @@ class PaymentRun:
         # SAP returns it on every CLEARED and REOPENED row. mock-sap#87 is the
         # other half - it makes SAP pick the right item; this makes the run agree
         # with whichever item SAP picked.
-        by_document = {i.document.rsplit("/", 1)[-1]: i for i in run.paying()}
+        # A netted payment's documents are each cleared, and each reopened,
+        # by SAP's own row for it (#104).
+        self.follow(run)
+        by_document = {m.document.rsplit("/", 1)[-1]: m
+                       for i in run.paying() for m in i.members()}
 
         def attributed(line, what):
             """SAP's row matched to the item it is about, or a problem said out loud."""
@@ -1416,9 +1786,10 @@ class PaymentRun:
         body = []
         for position, line in enumerate(lines, 1):
             quoted, note = quoted_by(line)
-            reference = (
+            # A netted payment names each document, in its own E1EDP02 (#104).
+            reference = "".join(
                 "<E1EDP02 SEGMENT=\"1\"><QUALF>009</QUALF><BELNR>%s</BELNR></E1EDP02>"
-                % escape(quoted))
+                % escape(each) for each in (line.get("references") or [quoted]))
             if note:
                 # The note to payee, in lines of 70 as a bank wraps it. SAP
                 # searches it only on a line that states no reference.

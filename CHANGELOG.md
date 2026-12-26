@@ -8,6 +8,32 @@ says so where it does.
 
 ## [Unreleased]
 
+**Changes behaviour:** a supplier with a credit memo open is paid the
+difference, where their invoices were skipped. Needs mock-sap 0.25.0.
+
+### Added
+
+- **A payment run nets a supplier's credit memos against their invoices**
+  ([#104]), as SAP's F110 does. A supplier's invoices due in the run, less
+  their open credit memos, are paid as one transfer for the difference. Its
+  `EndToEndId` is the invoice with the first reference, and its remittance
+  names each document, a credit memo as a credit note (`CREN`). Every
+  document gets the run's claim, credit memos first, and the statement line
+  is posted to SAP naming each one, found again in SAP by that claim, so a
+  process that did not send the payment reconciles it too. SAP clears them
+  all with one payment document, and each is `cleared`, or `returned` when
+  the payment comes back. A refusal, at once or after acceptance, takes every
+  claim off, carrier last, so a crash half way leaves what the next run finds
+  again. Credit memos worth as much as the invoices or more are carried
+  forward and nothing is paid. An invoice the run cannot pay is left out and
+  the rest net. A credit memo that cannot be quoted, or two documents with
+  one reference, holds the supplier's invoices for a person. A run started
+  again pays exactly what it claimed. In NACHA mode nothing is netted, as
+  before.
+- **An 820 tells the supplier which credit memo was taken off** ([#104]). A
+  row of SAP's payment advice without the minus is money towards us, a credit
+  memo netted: it is read as a negative amount and sent as `RMR*CM`.
+
 ## [0.9.0] - 2026-12-26
 
 What a crash, a refused login or an answer that never came used to lose, or
@@ -776,4 +802,5 @@ These differ from the last copies the mocks carried.
 [#98]: https://github.com/rseufert/mock-acme/issues/98
 [#100]: https://github.com/rseufert/mock-acme/issues/100
 [#102]: https://github.com/rseufert/mock-acme/issues/102
+[#104]: https://github.com/rseufert/mock-acme/issues/104
 [#110]: https://github.com/rseufert/mock-acme/issues/110

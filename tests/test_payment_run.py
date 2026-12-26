@@ -93,8 +93,9 @@ class Sap(SapSession):
         super().__init__(SAP)
         self.today = today
 
-    def invoice(self, supplier, reference, gross, terms="0001", dated=None):
+    def invoice(self, supplier, reference, gross, terms="0001", dated=None, kind="INVO"):
         """An inbound INVOIC: the supplier bills us, and SAP posts a payable.
+        With `kind` `CRME`, a credit memo: what the supplier owes back.
 
         Returns what SAP posted: the supplier invoice, its fiscal year and the
         accounting document behind the open item.
@@ -105,14 +106,17 @@ class Sap(SapSession):
         receipt = self.write("POST", "/sap/bc/idoc/idoc_xml", """<?xml version="1.0"?>
 <INVOIC02><IDOC BEGIN="1">
 <EDI_DC40 SEGMENT="1"><IDOCTYP>INVOIC02</IDOCTYP><MESTYP>INVOIC</MESTYP></EDI_DC40>
-<E1EDK01 SEGMENT="1"><CURCY>%s</CURCY><ZTERM>%s</ZTERM></E1EDK01>
+<E1EDK01 SEGMENT="1"><CURCY>%s</CURCY><ZTERM>%s</ZTERM><BSART>%s</BSART></E1EDK01>
 <E1EDKA1 SEGMENT="1"><PARVW>LF</PARVW><PARTN>%s</PARTN></E1EDKA1>
 <E1EDK02 SEGMENT="1"><QUALF>009</QUALF><BELNR>%s</BELNR></E1EDK02>
 <E1EDK03 SEGMENT="1"><IDDAT>012</IDDAT><DATUM>%s</DATUM></E1EDK03>
 <E1EDS01 SEGMENT="1"><SUMID>011</SUMID><SUMME>%s</SUMME></E1EDS01>
-</IDOC></INVOIC02>""" % (CURRENCY, terms, supplier, reference, dated, gross),
+</IDOC></INVOIC02>""" % (CURRENCY, terms, kind, supplier, reference, dated, gross),
             "application/xml")
         return json.loads(receipt)["APPLIED"][0]
+
+    def credit_memo(self, supplier, reference, gross, dated=None):
+        return self.invoice(supplier, reference, gross, dated=dated, kind="CRME")
 
     def domestic_bank(self, supplier, routing, account):
         """Give a supplier's account the US details a NACHA run pays to: the
@@ -1505,8 +1509,10 @@ class ASupplierCreditMemo(MocksCase):
             return rows
         return unittest.mock.patch.object(payment_run_module, "odata", odata)
 
-    def test_it_is_not_paid_and_its_suppliers_invoices_are_left_for_a_person(self):
-        """1,200.00 owed and 300.00 owed back: 1,500.00 was paid."""
+    def test_one_that_cannot_be_quoted_leaves_its_suppliers_invoices_for_a_person(self):
+        """1,200.00 owed and 300.00 owed back: 1,500.00 was paid (#95). A
+        credit memo SAP has no supplier invoice for has no reference to net by
+        (#104), so the invoices are still not paid whole."""
         self.sap.invoice(GLOBEX, "GLX-4711", "1200.00")
         self.sap.invoice(UMBRELLA, "UMB-0815", "238.00")
         with self.with_a_credit_memo(GLOBEX, "300.00"):
@@ -1516,22 +1522,36 @@ class ASupplierCreditMemo(MocksCase):
         self.assertEqual({r: i.status for r, i in items.items()},
                          {"": "skipped", "GLX-4711": "skipped", "UMB-0815": "accepted"},
                          [i.reason for i in run.items] + run.problems)
-        self.assertIn("credit memo", items["GLX-4711"].reason)
-        self.assertIn("300.00", items["GLX-4711"].reason)
+        self.assertIn("credit memo 5100009999", items["GLX-4711"].reason)
+        self.assertIn("left for a person", items["GLX-4711"].reason)
         self.assertEqual(sum(Decimal(i.amount) for i in run.paying()), Decimal("238.00"))
         [memo] = [i for i in run.items if i.document.endswith("/5100009999")]
         self.assertEqual((memo.status, memo.amount), ("skipped", "300.00"))
-        self.assertIn("owes back", memo.reason)
+        self.assertIn("no supplier invoice", memo.reason)
 
     def test_a_credit_memo_with_nothing_else_due_is_still_in_the_run(self):
         """Money owed back is seen, even with nothing of that supplier's to pay."""
         self.sap.invoice(UMBRELLA, "UMB-0815", "238.00")
-        with self.with_a_credit_memo(GLOBEX, "300.00"):
-            run = self.payments.run(self.today, "R1")
+        self.sap.credit_memo(GLOBEX, "GLX-CM", "300.00")
+        run = self.payments.run(self.today, "R1")
         [memo] = [i for i in run.items if i.supplier == GLOBEX]
-        self.assertEqual(memo.status, "skipped")
-        self.assertIn("a credit memo of 300.00", memo.reason)
+        self.assertEqual((memo.status, memo.amount), ("skipped", "300.00"))
+        self.assertIn("this run does not net" if NACHA else "no invoice due", memo.reason)
         self.assertEqual(self.by_reference(run)["UMB-0815"].status, "accepted")
+
+    def test_a_nacha_run_nets_nothing_and_leaves_the_invoices_for_a_person(self):
+        """An ACH entry and a BAI2 statement carry one reference each (#104)."""
+        if not NACHA:
+            self.skipTest("an ISO 20022 run nets: ANettedPayment")
+        self.sap.invoice(GLOBEX, "GLX-4711", "1200.00")
+        self.sap.credit_memo(GLOBEX, "GLX-CM", "300.00")
+        run = self.payments.run(self.today, "R1")
+        items = self.by_reference(run)
+        self.assertEqual({r: i.status for r, i in items.items()},
+                         {"GLX-4711": "skipped", "GLX-CM": "skipped"})
+        self.assertIn("left for a person", items["GLX-4711"].reason)
+        self.assertIn("300.00", items["GLX-4711"].reason)
+        self.assertEqual(run.paying(), [])
 
     def test_a_row_as_sap_writes_it_is_told_by_its_code_alone(self):
         """mock-sap stores every amount unsigned; the code says the side."""
@@ -1931,3 +1951,254 @@ class TwoSuppliersWithOneInvoiceNumber(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Crash(Exception):
+    """The process stopping, half way through what it was doing."""
+
+
+class ANettedPayment(StatementCase):
+    """#104: a supplier's credit memos are taken off their invoices, and the
+    difference is paid in one payment, as SAP's F110 pays."""
+
+    def setUp(self):
+        super().setUp()
+        if NACHA:
+            self.skipTest("a NACHA run does not net")
+
+    def another(self):
+        return PaymentRun(SAP, BANK, ACME, MODE)
+
+    def claim(self, reference):
+        row = self.cube_item(reference)
+        day = sap_date(row["PaymentRunDate"])
+        return row["PaymentRunID"], day.isoformat() if day else ""
+
+    def three(self):
+        """Two invoices and a credit memo of Globex's, and Umbrella's invoice."""
+        self.sap.invoice(GLOBEX, "GLX-1", "1200.00")
+        self.sap.invoice(GLOBEX, "GLX-2", "500.00")
+        self.sap.credit_memo(GLOBEX, "GLX-CM", "300.00")
+        self.sap.invoice(UMBRELLA, "UMB-0815", "238.00")
+
+    def paid(self):
+        """What left ACME's account for each EndToEndId, in cents."""
+        return {p["end_to_end_id"]: p["amount"] for p in control(BANK, "GET", "/_mock/payments")
+                if p.get("status") not in ("RJCT", "rejected")}
+
+    def stops_after(self, writes, taking_off=False):
+        """The process stops once `writes` claims are written, or taken off."""
+        real, done = self.payments.write_claim, []
+
+        def write_claim(item, identification, date):
+            if bool(identification) == (not taking_off) and len(done) == writes:
+                raise Crash()
+            said = real(item, identification, date)
+            if bool(identification) == (not taking_off):
+                done.append(item.reference)
+            return said
+        return unittest.mock.patch.object(self.payments, "write_claim", write_claim)
+
+    def test_the_difference_is_paid_in_one_payment_and_every_document_cleared(self):
+        """1,200.00 and 500.00 owed, 300.00 owed back: one payment of 1,400.00."""
+        self.three()
+        run = self.pay_on_monday()
+        self.assertEqual([(i.reference, i.status, i.amount) for i in run.items],
+                         [("GLX-1", "accepted", "1400.00"), ("UMB-0815", "accepted", "238.00")],
+                         run.problems)
+        [payment] = [i for i in run.items if i.supplier == GLOBEX]
+        self.assertEqual([(m.reference, m.credit, m.status) for m in payment.netted],
+                         [("GLX-2", False, "accepted"), ("GLX-CM", True, "accepted")])
+        self.assertEqual(self.paid(), {"GLX-1": 140000, "UMB-0815": 23800})
+        # The supplier is told what it is for: each document, the credit memo
+        # as a credit note.
+        sent = self.payments.payment_file(run, run.paying())
+        self.assertEqual(re.findall(r"<Cd>(\w+)</Cd></CdOrPrtry></Tp><Nb>([\w-]+)</Nb>", sent),
+                         [("CINV", "GLX-1"), ("CINV", "GLX-2"), ("CREN", "GLX-CM")])
+        self.assertIn('<CdtNoteAmt Ccy="EUR">300.00</CdtNoteAmt>', sent)
+        self.assertEqual({r: self.claim(r)[0] for r in ("GLX-1", "GLX-2", "GLX-CM")},
+                         {"GLX-1": "R1", "GLX-2": "R1", "GLX-CM": "R1"})
+
+        self.payments.reconcile(run)
+        self.assertEqual([(i.reference, i.status) for i in run.items],
+                         [("GLX-1", "cleared"), ("UMB-0815", "cleared")], run.problems)
+        self.assertEqual([m.status for m in payment.netted], ["cleared", "cleared"])
+        clearing = {self.clearing(r) for r in ("GLX-1", "GLX-2", "GLX-CM")}
+        self.assertEqual(len(clearing), 1, "one payment document clears all three")
+        self.assertNotIn("", clearing)
+        self.assertEqual(self.payments.select(self.bank_today()), [])
+
+    def test_credit_memos_worth_as_much_as_the_invoices_are_carried_forward(self):
+        self.sap.invoice(GLOBEX, "GLX-1", "300.00")
+        self.sap.credit_memo(GLOBEX, "GLX-CM", "300.00")
+        self.sap.credit_memo(UMBRELLA, "UMB-CM", "50.00")
+        run = self.pay_on_monday()
+        self.assertEqual({i.reference: i.status for i in run.items},
+                         {"GLX-1": "skipped", "GLX-CM": "skipped", "UMB-CM": "skipped"})
+        self.assertIn("carried forward", self.by_reference(run)["GLX-1"].reason)
+        self.assertIn("no invoice due", self.by_reference(run)["UMB-CM"].reason)
+        self.assertEqual(self.paid(), {})
+        self.assertEqual(self.claim("GLX-CM"), ("", ""))
+
+    def test_an_invoice_the_run_cannot_pay_is_left_out_and_the_rest_net(self):
+        self.three()
+        real = self.payments.complete
+
+        def complete(item, row):
+            real(item, row)
+            if item.reference == "GLX-2":
+                item.status, item.reason = "skipped", "payment method 'C' is not a transfer"
+        with unittest.mock.patch.object(self.payments, "complete", complete):
+            run = self.pay_on_monday()
+        items = self.by_reference(run)
+        self.assertEqual((items["GLX-1"].amount, items["GLX-2"].status), ("900.00", "skipped"))
+        self.assertEqual(self.paid()["GLX-1"], 90000)
+
+    def test_two_documents_with_one_reference_are_held(self):
+        self.sap.invoice(GLOBEX, "GLX-1", "1200.00")
+        self.sap.credit_memo(GLOBEX, "GLX-1", "300.00")
+        run = self.pay_on_monday()
+        self.assertEqual({i.status for i in run.items}, {"skipped"})
+        self.assertIn("same reference", run.items[0].reason)
+        self.assertEqual(self.paid(), {})
+
+    def test_a_claim_sap_will_not_take_takes_the_others_off_and_sends_nothing(self):
+        self.three()
+        real = self.payments.write_claim
+
+        def write_claim(item, identification, date):
+            if identification and item.reference == "GLX-2":
+                return "SAP answered 423 to the payment run on invoice x: locked"
+            return real(item, identification, date)
+        with unittest.mock.patch.object(self.payments, "write_claim", write_claim):
+            run = self.pay_on_monday()
+        self.assertEqual(self.by_reference(run)["GLX-1"].status, "skipped")
+        self.assertEqual(self.paid(), {"UMB-0815": 23800})
+        self.assertEqual({r: self.claim(r) for r in ("GLX-1", "GLX-2", "GLX-CM")},
+                         dict.fromkeys(("GLX-1", "GLX-2", "GLX-CM"), ("", "")))
+
+    def test_stopped_after_any_claim_the_run_started_again_pays_no_more_than_is_owed(self):
+        """Review of #104: claimed before the credit memo, the invoice alone
+        was the set, and 1,200.00 was paid on 900.00 owed."""
+        for writes in (1, 2, 3):
+            with self.subTest(writes=writes):
+                self.setUp()
+                self.three()
+                self.advance(self.monday)
+                with self.stops_after(writes), self.assertRaises(Crash):
+                    self.payments.run(self.monday, "R1")
+                again = self.another().run(self.monday, "R1")
+                later = self.another().run(self.monday, "R2")
+                globex = {k: v for k, v in self.paid().items() if k.startswith("GLX")}
+                self.assertEqual(sum(globex.values()), 140000, (globex, again.problems))
+                if writes == 2:
+                    # The credit memo and GLX-2 were claimed: that much is paid,
+                    # and GLX-1 by the next run.
+                    self.assertEqual(globex, {"GLX-2": 20000, "GLX-1": 120000})
+                    self.assertIn("not in this run's payment",
+                                  self.by_reference(again)["GLX-1"].reason)
+                else:
+                    self.assertEqual(globex, {"GLX-1": 140000})
+                self.assertEqual([i.status for i in later.items if i.supplier == GLOBEX
+                                  and i.status != "skipped"], [] if writes != 2 else ["accepted"])
+
+    def test_a_credit_memo_arriving_before_the_run_is_started_again_waits(self):
+        self.sap.invoice(GLOBEX, "GLX-1", "1200.00")
+        self.advance(self.monday)
+        self.payments.run(self.monday, "R1")
+        self.sap.credit_memo(GLOBEX, "GLX-CM", "300.00")
+        again = self.another().run(self.monday, "R1")
+        self.assertTrue(again.duplicate)
+        items = self.by_reference(again)
+        self.assertEqual((items["GLX-1"].amount, items["GLX-CM"].status), ("1200.00", "skipped"))
+        self.assertIn("not in this run's payment", items["GLX-CM"].reason)
+        self.assertEqual(self.paid(), {"GLX-1": 120000})
+        self.assertEqual(self.claim("GLX-CM"), ("", ""))
+
+    def test_a_refusal_takes_every_claim_off(self):
+        self.sap.invoice(INITECH, "INI-1", "595.00")
+        self.sap.credit_memo(INITECH, "INI-CM", "95.00")
+        run = self.pay_on_monday()
+        [payment] = run.items
+        self.assertEqual((payment.status, payment.reason, payment.amount),
+                         ("rejected", CLOSED, "500.00"))
+        self.assertEqual([m.status for m in payment.netted], ["rejected"])
+        self.assertEqual((self.claim("INI-1"), self.claim("INI-CM")), (("", ""), ("", "")))
+
+    def refused_after_acceptance(self):
+        self.three()
+        run = self.payments.run(self.today, "R1")      # Friday 16:00: settles Monday
+        self.assertEqual(self.by_reference(run)["GLX-1"].status, "accepted")
+        control(BANK, "PATCH", "/_mock/accounts/ACME", {"closed": True})
+        self.advance(self.monday + datetime.timedelta(days=1))
+        control(BANK, "PATCH", "/_mock/accounts/ACME", {"closed": False})
+        return run
+
+    def test_a_refusal_after_acceptance_frees_the_whole_set_for_a_later_run(self):
+        """Review of #104: the refusal names GLX-1 alone, and GLX-2 and the
+        credit memo kept run R1's claim for good."""
+        self.refused_after_acceptance()
+        second = self.another().run(self.monday + datetime.timedelta(days=1), "R2")
+        self.assertTrue(any("claims on the 3 documents it netted" in p for p in second.problems),
+                        second.problems)
+        self.assertEqual({r: self.claim(r)[0] for r in ("GLX-1", "GLX-2", "GLX-CM")},
+                         {"GLX-1": "R2", "GLX-2": "R2", "GLX-CM": "R2"})
+        self.assertEqual(self.by_reference(second)["GLX-1"].amount, "1400.00")
+
+    def test_stopped_while_taking_claims_off_nothing_stays_claimed_for_good(self):
+        for writes in (1, 2):
+            with self.subTest(writes=writes):
+                self.setUp()
+                self.refused_after_acceptance()
+                day = self.monday + datetime.timedelta(days=1)
+                with self.stops_after(writes, taking_off=True), self.assertRaises(Crash):
+                    self.payments.run(day, "R2")
+                third = self.another().run(day, "R3")
+                self.assertEqual({r: self.claim(r)[0] for r in ("GLX-1", "GLX-2", "GLX-CM")},
+                                 dict.fromkeys(("GLX-1", "GLX-2", "GLX-CM"), "R3"),
+                                 third.problems)
+                self.assertEqual(self.by_reference(third)["GLX-1"].amount, "1400.00")
+
+    def test_a_payment_run_that_did_not_send_it_reconciles_it(self):
+        self.three()
+        self.pay_on_monday()
+        fresh = Run(self.monday, "R1")
+        self.another().reconcile(fresh)
+        self.assertEqual(fresh.problems, [])
+        for reference in ("GLX-1", "GLX-2", "GLX-CM"):
+            self.assertNotEqual(self.clearing(reference), "", reference)
+
+    def test_a_set_that_does_not_come_to_the_payment_is_not_quoted(self):
+        """What SAP holds under the run's claim is quoted only when it adds up."""
+        self.three()
+        run = self.pay_on_monday()
+        late = self.sap.credit_memo(GLOBEX, "GLX-CM2", "10.00")
+        self.sap.write("PATCH", ODATA + "/API_SUPPLIERINVOICE_PROCESS_SRV/A_SupplierInvoice"
+                       "(SupplierInvoice='%s',FiscalYear='%s')"
+                       % (late["SUPPLIERINVOICE"], late["FISCALYEAR"]),
+                       json.dumps({"PaymentRunID": "R1",
+                                   "PaymentRunDate": to_sap_date(self.monday)}),
+                       "application/json")
+        self.payments.reconcile(run)
+        self.assertTrue(any("come to 1390.00, so only GLX-1 was quoted" in p
+                            for p in run.problems), run.problems)
+        self.assertEqual(self.clearing("GLX-2"), "")
+        self.assertEqual(self.by_reference(run)["GLX-1"].status, "accepted")
+
+    def test_a_returned_net_payment_reopens_every_document(self):
+        control(BANK, "PATCH", "/_mock/accounts/ACME", {
+            "behaviour": "return-later",
+            "parameters": {"end_to_end_id": "GLX-1", "days": 3, "reason": CLOSED}})
+        self.three()
+        run = self.pay_on_monday()
+        self.payments.reconcile(run)
+        self.assertEqual(self.by_reference(run)["GLX-1"].status, "cleared")
+        self.advance(self.monday + datetime.timedelta(days=4))
+        self.payments.reconcile(run)
+        [payment] = [i for i in run.items if i.supplier == GLOBEX]
+        self.assertEqual([payment.status] + [m.status for m in payment.netted],
+                         ["returned", "returned", "returned"], run.problems)
+        for reference in ("GLX-1", "GLX-2", "GLX-CM"):
+            row = self.cube_item(reference)
+            self.assertEqual((row["ClearingAccountingDocument"], row["ClearingIsReversed"]),
+                             ("", True), reference)

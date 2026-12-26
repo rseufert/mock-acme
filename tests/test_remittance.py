@@ -241,6 +241,18 @@ class ReadingWhatSapWrote(unittest.TestCase):
             read_pexr2002(self.ADVICE.replace("3570.00-", "3570.00"))
         self.assertIn("money out", str(refused.exception))
 
+    def test_a_row_without_the_minus_is_a_credit_memo_taken_off(self):
+        """#104: a netted payment's credit memo, as mock-sap writes it."""
+        netted = (self.ADVICE.replace("3570.00-", "2570.00-")
+                  .replace("INV-2", "CM-1").replace("2380.00-", "1000.00"))
+        advice = read_pexr2002(netted)
+        self.assertEqual(advice["total"], Decimal("2570.00"))
+        self.assertEqual([(row["reference"], row["amount"]) for row in advice["invoices"]],
+                         [("INV-1", Decimal("1190.00")), ("CM-1", Decimal("-1000.00"))])
+        interchange = advice_820(advice, US)
+        self.assertIn("RMR*IV*INV-1**1190.00~", interchange)
+        self.assertIn("RMR*CM*CM-1**-1000.00~", interchange)
+
     def test_bpr01_says_no_money_moves_on_this_document(self):
         """`I` keeps it an advice; a payment-order code would be refused."""
         interchange = advice_820(read_pexr2002(self.ADVICE), US)
