@@ -8,6 +8,26 @@ says so where it does.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-26
+
+What a crash, a refused login or an answer that never came used to lose, or
+do twice.
+
+**Before you upgrade, finish and save any `pay_invoices` run that 0.8.0 left
+unfinished.** Its payments go under other message ids here, so the bank would
+not know a second copy.
+
+**Changes behaviour:**
+
+- `PayInvoices.pay` sends one file for each invoice, and its answer has
+  `files` in place of one `msg_id` and `http_status`.
+- `pay_invoices` and `payment_run` leave the messages they read in the
+  mailboxes. `payment_run` still takes NACHA return files.
+- `Bridge.receive` has a result for every order, with `posted`, `waiting` and
+  `problems`, and holds for a person what sending again would not put right.
+- A supplier's credit memo is never paid, and that supplier's invoices are
+  skipped while one is open.
+
 ### Added
 
 - **A clock for what mock-acme writes** ([#72]). `ProcureToPay`, `PaymentRun`,
@@ -702,6 +722,7 @@ These differ from the last copies the mocks carried.
   for a run to write (rseufert/mock-sap#90). A test states this behaviour so
   that it stays visible.
 
+[0.9.0]: https://github.com/rseufert/mock-acme/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/rseufert/mock-acme/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/rseufert/mock-acme/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/rseufert/mock-acme/compare/v0.6.0...v0.6.1
