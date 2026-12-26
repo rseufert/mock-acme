@@ -87,7 +87,7 @@ import urllib.request
 from decimal import ROUND_HALF_UP, Decimal
 
 from . import net
-from .po_bridge import x12_quantity
+from .po_bridge import NotSent, x12_quantity
 
 PO_SERVICE = "/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV"
 MATERIAL_DOCUMENTS = ("/sap/opu/odata/sap/API_MATERIAL_DOCUMENT_SRV"
@@ -120,7 +120,11 @@ class Sap:
             headers = {"Accept": "application/json"}
             if method != "GET":
                 if self.token is None:
-                    self.token = self._fetch_token()
+                    try:
+                        self.token = self._fetch_token()
+                    except (urllib.error.URLError, OSError) as error:
+                        # The write was never sent, whatever the fetch got (#98).
+                        raise NotSent(error)
                 headers["X-CSRF-Token"] = self.token
                 headers["Content-Type"] = content_type
             req = urllib.request.Request(self.base + path, data, headers, method=method)
@@ -783,6 +787,11 @@ class InvoiceCheck:
                 "SAP answered %d to the invoice IDoc" % error.code])
             return result, None
         except (urllib.error.URLError, OSError) as error:
+            if net.never_sent(error):
+                # It never reached SAP: refused, or its CSRF token not fetched.
+                # SAP holds nothing, and it is sent again (#98). Marked as
+                # unanswered, the next run blocked it as one SAP may hold.
+                return waiting("The invoice IDoc did not reach SAP", error), False
             # No answer at all: it may have arrived. Kept, and marked, so that
             # the next run asks `after_no_answer` before it sends anything.
             return waiting("SAP did not answer the invoice IDoc", error), True
