@@ -50,7 +50,10 @@ others: it answers status `51` and posts nothing.
 `payment_run` needs **mock-sap 0.19.0 or later**. It writes which payment run
 has an invoice on the invoice itself, which an older mock-sap refuses, so
 nothing is paid. And against an older one, a customer's payment that quotes
-the number of an invoice already paid reopens that invoice.
+the number of an invoice already paid reopens that invoice. To net a
+supplier's credit memos against their invoices it needs **mock-sap 0.25.0 or
+later**: an older one does not clear a statement line that names a credit
+memo, so the payment stays accepted and its documents stay claimed.
 
 ### Against mocks on a pinned clock
 
@@ -204,6 +207,21 @@ It has other edges:
   package's reading: its list has no code for a duplicate, which is told as a
   wrong reference (`REF`), nor for a currency, which is told as other (`OTH`).
 
+- A supplier's credit memos are taken off their invoices due in the run, and
+  the difference is paid in one payment, as SAP's F110 pays. Its `EndToEndId`
+  is the invoice with the first reference, and its remittance names every
+  document. The statement brings back only that one reference, so the run
+  finds the others in SAP, as the documents claimed by the same run for the
+  same supplier, and quotes them only when they come to the line. Credit
+  memos that come to as much as the invoices or more are carried forward, and
+  nothing is paid. In NACHA mode nothing is netted: an ACH entry and a BAI2
+  statement carry one reference, so the supplier's invoices are left for a
+  person while a credit memo is open. A run that stopped after claiming a
+  supplier's credit memo, before any invoice it outweighs, sent nothing; a
+  different run then leaves that supplier's invoices alone and says to start
+  the stopped run again, since it may still be running. Netting never pays two invoices without
+  a credit memo in one payment: mock-sap does not yet clear that
+  (mock-sap#271).
 - A run's identification is one to six characters, which is SAP's own limit.
   A longer one is refused before anything is selected.
 - When the bank refuses a payment and SAP cannot then be reached, the claim

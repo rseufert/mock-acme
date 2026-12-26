@@ -22,6 +22,14 @@ its own account the way a bank statement does, with the minus after the number
 `C`: a credit on the supplier's account. The sign is read rather than assumed,
 so an advice that is not money out is refused instead of being relabelled.
 
+**A row without the minus is a credit memo taken off** (#104). A payment that
+netted a supplier's credit memo against their invoices is money out in total,
+and one of its rows is money the other way: mock-sap writes that row without
+the minus, so the rows still add up to the total. It is read as a negative
+amount, and goes to the 820 as an `RMR` with `RMR01` `CM` and a negative
+`RMR04`. The total is still read strictly: an advice that is not money out
+overall is refused, as before.
+
 The tests are in tests/test_remittance.py.
 """
 import datetime
@@ -85,9 +93,12 @@ def read_pexr2002(xml):
     amount = header.find("./E1IDPU5")
     invoices = []
     for item in header.findall("./E1IDPU1"):
+        figure = _text(item, "./E1IDPU5/MOABETR")
         invoices.append({
             "reference": _text(item, "./E1EDP02/BELNR"),
-            "amount": _amount(_text(item, "./E1IDPU5/MOABETR")),
+            # Without the minus, money towards us: a credit memo taken off.
+            "amount": (_amount(figure) if figure.endswith("-")
+                       else -Decimal(figure or "0")),
         })
     return {
         "trace": _text(header, "./BGMREF"),
@@ -130,7 +141,10 @@ def advice_820(advice, sender, receiver="MOCKEDI", control=1, total=None, now=No
     # RMR01 `IV` is the seller's invoice number - the number the supplier
     # quotes, not ours. RMR03 is a payment action code and is left empty
     # rather than filled with one this module has no basis to choose.
-    body += ["RMR*IV*%s**%s" % (row["reference"], row["amount"])
+    # `CM`, a credit memo, for a row taken off the payment, whose amount is
+    # then negative (#104).
+    body += ["RMR*%s*%s**%s" % ("CM" if row["amount"] < 0 else "IV",
+                                row["reference"], row["amount"])
              for row in advice["invoices"]]
     body += ["SE*%d*0001" % (len(body) + 1)]
     envelope = [
