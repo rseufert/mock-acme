@@ -753,6 +753,16 @@ class PaymentRun:
                         "a credit memo of %s %s: money supplier %s owes back, which "
                         "this run does not net" % (item.amount, item.currency, supplier))
                 continue
+            # Another run that claimed a credit memo of theirs and no invoice it
+            # outweighs sent no file: its carrier would be an invoice, and its
+            # net more than nothing. It stopped half way, or is half way now,
+            # so its claims are not this run's to take off. Paid whole without
+            # that credit memo, the supplier is paid more than they are owed.
+            stalled = self.stalled_claims(run, group)
+            if stalled:
+                for item in invoices + open_credits:
+                    item.status, item.reason = "skipped", stalled
+                continue
             # Before this run skips any of them: a credit memo `complete_credit`
             # could not quote, not one another run holds.
             unquotable = [c for c in credits if c.status == "skipped"
@@ -837,6 +847,24 @@ class PaymentRun:
                 item.status, item.reason = "skipped", "another item in this run has the same reference"
             seen.add(item.reference)
         self.follow(run)
+
+    @staticmethod
+    def stalled_claims(run: Run, group: List[Item]) -> str:
+        """Why a supplier's invoices wait for another run started again, or ""."""
+        ours = (run.identification, run.run_on.isoformat())
+        by_run: Dict[Tuple[str, str], List[Item]] = {}
+        for item in group:
+            if item.run_id and (item.run_id, item.run_date) != ours:
+                by_run.setdefault((item.run_id, item.run_date), []).append(item)
+        for (run_id, run_date), claimed in sorted(by_run.items()):
+            credits = [i for i in claimed if i.credit]
+            if credits and (all(i.credit for i in claimed) or owed(claimed) <= 0):
+                return ("payment run %s of %s claimed %s of supplier %s and sent "
+                        "nothing; start %s again" % (
+                            run_id, run_date, "; ".join(
+                                "credit memo %s" % (c.reference or c.document)
+                                for c in credits), group[0].supplier, run_id))
+        return ""
 
     @staticmethod
     def follow(run: Run) -> None:

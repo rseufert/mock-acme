@@ -2102,6 +2102,31 @@ class ANettedPayment(StatementCase):
                 self.assertEqual([i.status for i in later.items if i.supplier == GLOBEX
                                   and i.status != "skipped"], [] if writes != 2 else ["accepted"])
 
+    def test_another_run_waits_for_one_that_claimed_a_credit_memo_and_sent_nothing(self):
+        """Review of #117: R1 stopped after claiming the credit memo, and R2
+        paid both invoices whole, 1,250.00 of 850.00. Likewise a claimed part
+        that comes to nothing."""
+        for invoices, writes in ((("750.00", "500.00"), 1), (("1000.00", "300.00"), 2)):
+            with self.subTest(invoices=invoices, writes=writes):
+                self.setUp()
+                self.sap.invoice(GLOBEX, "GLX-1", invoices[0])
+                self.sap.invoice(GLOBEX, "GLX-2", invoices[1])
+                self.sap.credit_memo(GLOBEX, "GLX-CM", "400.00")
+                self.advance(self.monday)
+                with self.stops_after(writes), self.assertRaises(Crash):
+                    self.payments.run(self.monday, "R1")
+                other = self.another().run(self.monday, "R2")
+                items = self.by_reference(other)
+                self.assertEqual(items["GLX-1"].status, "skipped")
+                self.assertIn("payment run R1 of %s claimed credit memo GLX-CM of supplier %s "
+                              "and sent nothing; start R1 again"
+                              % (self.monday.isoformat(), GLOBEX), items["GLX-1"].reason)
+                self.assertEqual(self.paid(), {})
+                self.assertEqual(self.claim("GLX-CM")[0], "R1", "not R2's to take off")
+                self.another().run(self.monday, "R1")
+                owed = sum(Decimal(a) for a in invoices) - Decimal("400.00")
+                self.assertEqual(sum(self.paid().values()), int(owed * 100))
+
     def test_a_credit_memo_arriving_before_the_run_is_started_again_waits(self):
         self.sap.invoice(GLOBEX, "GLX-1", "1200.00")
         self.advance(self.monday)

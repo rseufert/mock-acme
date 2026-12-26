@@ -216,7 +216,10 @@ It has other edges:
   memos that come to as much as the invoices or more are carried forward, and
   nothing is paid. In NACHA mode nothing is netted: an ACH entry and a BAI2
   statement carry one reference, so the supplier's invoices are left for a
-  person while a credit memo is open. Netting never pays two invoices without
+  person while a credit memo is open. A run that stopped after claiming a
+  supplier's credit memo, before any invoice it outweighs, sent nothing; a
+  different run then leaves that supplier's invoices alone and says to start
+  the stopped run again, since it may still be running. Netting never pays two invoices without
   a credit memo in one payment: mock-sap does not yet clear that
   (mock-sap#271).
 - A run's identification is one to six characters, which is SAP's own limit.
