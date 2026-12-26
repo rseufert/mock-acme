@@ -247,6 +247,39 @@ class PurchaseOrderToSupplier(unittest.TestCase):
         self.assertEqual(self.bridge.receive(), {}, "held, and not sent again")
         self.assertEqual(len(self.ordrsp_idocs()), 1)
 
+    def test_a_refused_login_waits_and_is_not_held(self):
+        """Review of #108: a 401 says nothing of the 855, and held it for good."""
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "status": 401,
+            "message": "Logon failed", "count": 1})
+        self.bridge.send(self.po)
+        waiting = self.bridge.receive()[self.po]
+        self.assertEqual((waiting["posted"], waiting["waiting"]), (False, True))
+        self.assertIn("SAP answered 401", waiting["problems"][0])
+        self.assertEqual((len(self.bridge.pending), self.bridge.held), (1, []))
+        self.assertTrue(self.bridge.receive()[self.po]["posted"], "sent again, and taken")
+        self.assertEqual(len(self.ordrsp_idocs()), 1)
+
+    def test_a_later_855_waits_behind_an_earlier_one_for_the_order(self):
+        """Review of #108: the first got a 503, the second posted, and the
+        first was sent after it, so SAP ended on the supplier's older word."""
+        self.bridge.send(self.po)
+        self.supplier_behaves("short-ship")
+        self.bridge.send(self.po)
+        control(SAP, "POST", "/_mock/faults", {
+            "match": "/sap/bc/idoc", "method": "POST", "status": 503, "count": 1})
+        result = self.bridge.receive()[self.po]
+        self.assertTrue(result["waiting"])
+        self.assertIn("behind an earlier 855", result["problems"][0])
+        self.assertEqual((len(self.bridge.pending), self.ordrsp_idocs()), (2, []))
+        result = self.bridge.receive()[self.po]
+        self.assertEqual((result["posted"], result["earlier"][0]["posted"]), (True, True))
+        self.assertEqual(result["earlier"][0]["exceptions"], [])
+        self.assertNotEqual(result["exceptions"], [], "the later, short one is last")
+        idocs = sorted(self.ordrsp_idocs(), key=lambda i: i["docnum"])
+        self.assertEqual(len(idocs), 2)
+        self.assertEqual(idocs[-1]["docnum"], result["idoc"])
+
     def test_two_855s_for_one_order_leave_both_results(self):
         """#100: the second overwrote the first in the results."""
         self.bridge.send(self.po)

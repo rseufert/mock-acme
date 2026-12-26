@@ -143,13 +143,18 @@ says so where it does.
 - **The PO bridge holds an ORDRSP SAP refuses, and reports one that waits**
   ([#100]). Any HTTP error from SAP left the 855 in `pending` with nothing
   in the results, so a refusal that would never change, such as a `400` for
-  the IDoc, was sent on every run for ever. A `4xx` is now held for a
-  person, as status `51` is, with what SAP said. A `5xx` is still kept and
-  sent next run, but now has a result: `posted` false, `waiting` true, and
-  SAP's answer in `problems`. **`receive` no longer returns `{}` while SAP
-  is down**, and every result has `waiting`. Two 855s for one order in one
-  run left one result, and what the first came to was lost: the result is
-  now the later one's, with the first in its `earlier`.
+  the IDoc, was sent on every run for ever. A `4xx` about the document is
+  now held for a person, as status `51` is, with what SAP said. A `5xx`, or
+  a `401`, `403`, `408` or `429`, which say nothing about the document
+  (`net.try_again`), is still kept and sent next run, but now has a result:
+  `posted` false, `waiting` true, and SAP's answer in `problems`.
+  **`receive` no longer returns `{}` while SAP is down**, and every result
+  has `waiting`. Two 855s for one order in one run left one result, and what
+  the first came to was lost: the result is now the later one's, with the
+  first in its `earlier`. And a later 855 for an order waits while an
+  earlier one waits, so SAP takes them in the order the supplier sent them:
+  the earlier one, sent again after the later had posted, left SAP on the
+  supplier's older word.
 
 ## [0.8.0] - 2026-12-14
 

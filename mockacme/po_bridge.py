@@ -255,8 +255,11 @@ class Bridge:
         "waiting": ..., "exceptions": [...], "problems": [...]}}. `exceptions`
         are the items not confirmed as ordered. An order SAP was not given or
         did not post has `posted` false and `problems` saying why. If SAP
-        answered with a 5xx it is `waiting`: kept in `pending`, and sent again
-        next run. Otherwise it is put in `held`:
+        answered with a 5xx, or refused the login or the timing and not the
+        document (`net.try_again`), it is `waiting`: kept in `pending`, and
+        sent again next run, and so is any later 855 for the same order, so
+        that SAP takes them in the order the supplier sent them. Otherwise it
+        is put in `held`:
 
         - a line status this does not know, as `IP` for a price the supplier
           changed. It stopped every confirmation, this one and every later
@@ -264,7 +267,7 @@ class Bridge:
         - an ORDRSP SAP filed in any status but 53. It was reported as
           confirmed (#77). It is not sent again: SAP has it, and posting it
           is done there once what stopped it is put right.
-        - an ORDRSP SAP refused with a 4xx, such as a 400 for the IDoc itself.
+        - an ORDRSP SAP refused with any other 4xx, such as a 400 for the IDoc.
           It was sent again on every run, for ever, and nothing said so (#100).
 
         Two 855s for one order in one run are both sent to SAP, in the order
@@ -276,6 +279,7 @@ class Bridge:
             if doc["code"] == "855"]
         self.save()             # collecting took them out of the mailbox
         results = {}
+        waiting = set()     # orders with an 855 SAP has not taken yet
         for doc in list(self.pending):
             # An 855 leaves `pending`, and the file, the moment SAP has it or
             # it is held, so a failure on a later one, or a crash, does not
@@ -286,6 +290,16 @@ class Bridge:
                           if status != "confirmed"]
             unknown = ["item %s is %s, a line status this does not tell SAP" % (item, status)
                        for item, (status, _) in sorted(lines.items()) if status not in ACTION]
+            if po_number in waiting:
+                # The supplier's later word on an order goes after its
+                # earlier one. Sent before it, SAP would take 5, then 9, then
+                # the waiting 5 again, and end on the old quantity (#100).
+                report(results, po_number, {
+                    "lines": lines, "idoc": None, "posted": False, "waiting": True,
+                    "exceptions": exceptions, "problems": [
+                        "kept for the next run behind an earlier 855 for order %s, "
+                        "which SAP has not taken yet" % po_number]})
+                continue
             if unknown:
                 self.hold(doc, results, lines, None, exceptions, unknown)
                 continue
@@ -294,8 +308,10 @@ class Bridge:
                                            ordrsp_idoc(po_number, lines), "application/xml")
             except urllib.error.HTTPError as error:
                 said = _said(error)
-                if error.code >= 500:
-                    # SAP could not, this time: the 855 stays, and is tried again.
+                if net.try_again(error):
+                    # SAP could not, this time, or refused who asked and not
+                    # what was sent: the 855 stays, and is tried again.
+                    waiting.add(po_number)
                     report(results, po_number, {
                         "lines": lines, "idoc": None, "posted": False, "waiting": True,
                         "exceptions": exceptions, "problems": [
