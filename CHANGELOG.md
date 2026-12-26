@@ -168,7 +168,9 @@ says so where it does.
   so SAP had the order confirmed twice when it had taken the first. It is
   now held for a person, saying SAP may have it, and the run goes on. So is
   one a gateway answered for with `502` or `504` (`net.may_be_done`), which
-  says nothing of what SAP did.
+  says nothing of what SAP did. One that never reached SAP, because the
+  connection was refused or the CSRF token could not be fetched
+  (`net.never_sent`), waits for the next run instead, as after a `5xx`.
 
 ## [0.8.0] - 2026-12-14
 

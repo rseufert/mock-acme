@@ -49,3 +49,14 @@ def may_be_done(error: urllib.error.HTTPError) -> bool:
     behind it did, which is the same as no answer at all: sent again, a write
     the system did is done twice."""
     return error.code in FROM_A_GATEWAY
+
+
+def never_sent(error: OSError) -> bool:
+    """Whether a request that failed without an HTTP answer never reached the
+    system whole, so the system did nothing (#98). `urllib` wraps in a
+    `URLError` what goes wrong connecting and sending: a connection refused,
+    a name not found, a time limit run out before the request was sent. What
+    goes wrong after, waiting for the answer, comes as it is: a `TimeoutError`
+    or a connection reset, and the system may have done the write."""
+    return (isinstance(error, urllib.error.URLError)
+            and not isinstance(error, urllib.error.HTTPError))
