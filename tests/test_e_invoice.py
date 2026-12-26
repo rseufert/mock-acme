@@ -633,6 +633,26 @@ class WhenSomethingFailsHalfWay(EInvoiceCase):
         self.assertEqual(self.at_the_supplier("1"), ("AP", [("AB", ""), ("AP", "")]))
         self.assertEqual(len(self.open_items()), 2)
 
+    def test_a_response_is_said_again_unless_it_was_the_response_that_was_refused(self):
+        """#110: a refused login says nothing of the response."""
+        for status, said in ((401, "AP"), (400, "AB")):
+            with self.subTest(status=status):
+                self.setUp()
+                self.supplier_invoices("GLX-9001", self.purchase())
+                self.invoices.collect()
+                real, failed = self.invoices.ask, []
+
+                def ask(method, path, body=None):
+                    if method == "POST" and not failed:
+                        failed.append(path)
+                        raise urllib.error.HTTPError(path, status, "no", {}, None)
+                    return real(method, path, body)
+                with unittest.mock.patch.object(self.invoices, "ask", ask):
+                    with self.assertRaises(urllib.error.HTTPError):
+                        self.invoices.run()
+                    self.invoices.run()
+                self.assertEqual(self.at_the_supplier()[0], said)
+
     def test_an_invoice_sap_took_without_answering_is_not_rejected(self):
         self.supplier_invoices("GLX-9001", self.purchase())
         real, lost = self.p2p.check.sap.request, []
