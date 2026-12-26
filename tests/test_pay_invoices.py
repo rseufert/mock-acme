@@ -283,6 +283,31 @@ class PayingSupplierInvoices(Paying, unittest.TestCase):
         self.run_.reconcile()
         self.assertEqual(self.statuses()[key], ("scheduled", ""))
 
+    def test_a_ledger_put_back_from_before_the_next_payment_finds_it_paid(self):
+        """#87: the old ledger knew only the refused file, and the bank's
+        messages about the payment after it were passed over."""
+        self.run_.vendors["MOCKEDI"] = dict(CLOSED)
+        [key] = self.invoiced("PO-7023")["new"]
+        self.run_.pay()
+        self.run_.reconcile()
+        self.assertTrue(self.statuses()[key][1].startswith("AC04"))
+        saved = copy.deepcopy(self.run_.ledger)
+
+        self.run_.vendors["MOCKEDI"] = dict(SUPPLIER)
+        self.run_.ledger[key]["problem"] = ""
+        before = self.balance()
+        self.assertEqual(self.run_.pay()["payments"], [key])
+        self.settle()
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("paid", ""))
+
+        self.run_.ledger = saved
+        self.assertEqual(self.run_.pay()["files"], [], "held, so nothing is sent")
+        self.run_.reconcile()
+        self.assertEqual(self.statuses()[key], ("paid", ""))
+        self.assertEqual(self.run_.pay()["files"], [])
+        self.assertEqual(before - self.balance(), 106800, "paid once")
+
     def test_insufficient_funds_leaves_invoices_open(self):
         self.bank_behaves(behaviour="insufficient-funds", balance=50000)
         keys = self.invoiced("PO-7005", "PO-7006")["new"]

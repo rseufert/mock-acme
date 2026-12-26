@@ -155,6 +155,13 @@ says so where it does.
   earlier one waits, so SAP takes them in the order the supplier sent them:
   the earlier one, sent again after the later had posted, left SAP on the
   supplier's older word.
+- **A ledger put back from before a payment finds that payment** ([#87]).
+  `pay_invoices` matched the bank's messages to the `MsgId` the ledger knew.
+  A ledger saved after a refusal, and put back after the invoice was paid
+  again, knew only the refused file, so the invoice stayed `open` and held
+  with the old reason until somebody cleared it. A message about the file an
+  open invoice would be paid in next is now read as about that invoice, and
+  the ledger catches up: here, to `paid`.
 
 ## [0.8.0] - 2026-12-14
 
@@ -707,6 +714,7 @@ These differ from the last copies the mocks carried.
 [#80]: https://github.com/rseufert/mock-acme/issues/80
 [#81]: https://github.com/rseufert/mock-acme/issues/81
 [#84]: https://github.com/rseufert/mock-acme/issues/84
+[#87]: https://github.com/rseufert/mock-acme/issues/87
 [#88]: https://github.com/rseufert/mock-acme/issues/88
 [#89]: https://github.com/rseufert/mock-acme/issues/89
 [#95]: https://github.com/rseufert/mock-acme/issues/95
